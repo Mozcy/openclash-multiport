@@ -14,6 +14,7 @@ fail() { echo "错误：$*" >&2; exit 1; }
 TTY_STATE=''
 LOCK_HELD=''
 UPDATE_WORK=''
+UPDATE_CHILD=''
 UPDATE_MUTATING=''
 KEEP_UPDATE_WORK=''
 restore_terminal() {
@@ -25,7 +26,7 @@ restore_terminal() {
 }
 cleanup() {
     restore_terminal
-    if [ -n "$UPDATE_MUTATING" ]; then
+    if [ -n "$UPDATE_MUTATING" ] && [ ! -f "$UPDATE_WORK/committed" ]; then
         echo '更新未完成，正在恢复更新前文件…' >&2
         if rollback_update; then
             echo '已恢复更新前的源码和部署文件。' >&2
@@ -34,10 +35,13 @@ cleanup() {
             echo "自动恢复未完成，请保留并检查：$UPDATE_WORK" >&2
         fi
     fi
-    if [ -n "$UPDATE_WORK" ] && [ -z "$KEEP_UPDATE_WORK" ]; then
+    if [ -n "$UPDATE_WORK" ] && [ -z "$UPDATE_CHILD" ] && [ -z "$KEEP_UPDATE_WORK" ]; then
         case "$UPDATE_WORK" in "$BASE"/.oc-mp-update-*) rm -rf "$UPDATE_WORK" ;; esac
     fi
-    [ -z "$LOCK_HELD" ] || rmdir "$LOCK_HELD" 2>/dev/null || :
+    if [ -n "$LOCK_HELD" ]; then
+        rm -f "$LOCK_HELD/handoff" || :
+        rmdir "$LOCK_HELD" 2>/dev/null || :
+    fi
 }
 trap cleanup 0
 trap 'exit 130' INT
@@ -334,12 +338,14 @@ start_watch() {
     "$SERVICE" enable || return 1
     "$SERVICE" start || return 1
 }
-begin_local() {
-    [ -z "$UPDATE_MUTATING" ] || return 0
-    UPDATE_WORK=$(mktemp -d "$BASE/.oc-mp-update-XXXXXX") || return 1
+begin_deployment() {
+    # Online updates share the parent's transaction. Only its owner rolls back.
+    if [ -z "$UPDATE_CHILD" ]; then
+        UPDATE_WORK=$(mktemp -d "$BASE/.oc-mp-update-XXXXXX") || return 1
+    fi
     save_deployed || return 1
     : > "$UPDATE_WORK/deploying" || return 1
-    UPDATE_MUTATING=1
+    if [ -z "$UPDATE_CHILD" ]; then UPDATE_MUTATING=1; fi
 }
 install_plugin() {
     for command in ruby curl uci; do
@@ -357,7 +363,7 @@ install_plugin() {
     ruby -c "$BASE/backend/openclash_multiport_failover.rb" >/dev/null || return 1
     sh -n "$BASE/backend/oc-multiport" || return 1
     backup_current || return 1
-    begin_local || return 1
+    begin_deployment || return 1
     stop_watch || return 1
     files | while IFS='|' read -r source target; do
         mkdir -p "$(dirname "$target")" || exit 1
@@ -439,28 +445,33 @@ download_release() {
          if(length(hash)!=64 || hash ~ /[^0-9a-f]/ || substr($0,65,2)!="  " || path=="" || path ~ /^\// || path ~ /\\/ || path ~ /[[:cntrl:]]/) exit 1
          n=split(path,a,"/");for(i=1;i<=n;i++) if(a[i]==".." || a[i]=="." || a[i]=="") exit 1}
         END {if(NR==0) exit 1}' "$RELEASE_DIR/SHA256SUMS" || fail '更新包校验清单格式错误'
-    (files | cut -d '|' -f 1; echo install.sh) | while IFS= read -r required; do
-        [ -s "$RELEASE_DIR/$required" ] || exit 1
-        awk -v name="$required" 'substr($0,67)==name {found=1} END {exit !found}' "$RELEASE_DIR/SHA256SUMS" || exit 1
-    done || fail '更新包缺少必要源码或对应校验值'
+    verify_required "$RELEASE_DIR" || fail '更新包缺少必要源码或对应校验值'
     (cd "$RELEASE_DIR" && sha256sum -c SHA256SUMS) || fail '更新包 SHA256 校验失败，当前文件未修改'
     sh -n "$RELEASE_DIR/install.sh" || fail '更新包安装脚本语法错误'
     ruby -c "$RELEASE_DIR/backend/openclash_proxy_multiport.rb" >/dev/null || fail '更新包 Ruby 语法错误'
     sh -n "$RELEASE_DIR/backend/oc-multiport" || fail '服务脚本语法错误'
     ruby -c "$RELEASE_DIR/backend/openclash_multiport_failover.rb" >/dev/null || fail '后台检测脚本语法错误'
     package_version=$(source_version "$RELEASE_DIR")
-    [ "$package_version" = unknown ] || [ "$package_version" = "$latest" ] || fail '源码版本与发布标签不一致'
+    [ "$package_version" = "$latest" ] || fail '源码版本与发布标签不一致'
+}
+verify_required() {
+    (files | cut -d '|' -f 1; echo install.sh) | while IFS= read -r required; do
+        [ -s "$1/$required" ] || exit 1
+        awk -v name="$required" 'substr($0,67)==name {found=1} END {exit !found}' "$1/SHA256SUMS" || exit 1
+    done
 }
 save_deployed() {
     mkdir "$UPDATE_WORK/deployed" || return 1
+    # The new installer may deploy files unknown to the running updater.
+    targets > "$UPDATE_WORK/targets" || return 1
     if [ -x "$SERVICE" ]; then
         if "$SERVICE" enabled; then : > "$UPDATE_WORK/enabled" || return 1; fi
         if "$SERVICE" running; then : > "$UPDATE_WORK/running" || return 1; fi
     fi
-    targets | while IFS= read -r target; do
-        [ ! -L "$target" ] || exit 1
-        [ ! -e "$target" ] || { [ -f "$target" ] && cp -p "$target" "$UPDATE_WORK/deployed/$(basename "$target")"; } || exit 1
-    done || return 1
+    while IFS= read -r target; do
+        [ ! -L "$target" ] || return 1
+        [ ! -e "$target" ] || { [ -f "$target" ] && cp -p "$target" "$UPDATE_WORK/deployed/$(basename "$target")"; } || return 1
+    done < "$UPDATE_WORK/targets" || return 1
 }
 replace_source() {
     mkdir "$UPDATE_WORK/previous" || return 1
@@ -489,11 +500,11 @@ rollback_update() {
     done
     if [ -f "$UPDATE_WORK/deploying" ]; then
         stop_watch || return 1
-        targets | while IFS= read -r target; do
+        while IFS= read -r target; do
             saved=$UPDATE_WORK/deployed/$(basename "$target")
-            if [ -f "$saved" ]; then cp -p "$saved" "$target" || exit 1
-            else rm -f "$target" || exit 1; fi
-        done || return 1
+            if [ -f "$saved" ]; then cp -p "$saved" "$target" || return 1
+            else rm -f "$target" || return 1; fi
+        done < "$UPDATE_WORK/targets" || return 1
         if [ -f "$UPDATE_WORK/enabled" ]; then "$SERVICE" enable || return 1; fi
         if [ -f "$UPDATE_WORK/running" ]; then "$SERVICE" start || return 1; fi
         refresh_luci || return 1
@@ -507,12 +518,12 @@ update_online() {
     if download_release; then :
     else update_status=$?; [ "$update_status" = 2 ] && return 0; return "$update_status"; fi
     backup_source || fail '源码备份失败，当前文件未修改'
-    save_deployed || fail '无法保存当前部署文件，当前文件未修改'
     UPDATE_MUTATING=1
     replace_source || fail '替换源码失败，将恢复更新前文件'
-    : > "$UPDATE_WORK/deploying" || fail '无法记录更新状态'
-    # Keep the current process and its lock while installing the verified new files.
-    install_plugin || fail '安装失败，将恢复更新前文件'
+    # Keep the lock in this process and run the verified release's own installer.
+    printf '%s\n' "$$" "$UPDATE_WORK" > "$LOCK_HELD/handoff" || fail '无法记录安装交接状态'
+    sh "$BASE/install.sh" install --from-update "$UPDATE_WORK" || fail '新版安装失败，将恢复更新前文件'
+    [ -f "$UPDATE_WORK/committed" ] || fail '新版安装器未确认安装完成'
     UPDATE_MUTATING=''
     printf '更新完成\n当前版本：%s\n源码备份：%s\n' "$latest" "$SOURCE_BACKUP"
 }
@@ -550,7 +561,7 @@ restore_backup() {
         command -v ruby >/dev/null 2>&1 || fail '移除覆写步骤需要 OpenClash 的 Ruby'
     fi
     backup_current
-    begin_local
+    begin_deployment
     stop_watch
     if [ "$restore_kind" = original ]; then
         [ ! -f "$CUSTOM" ] || hook remove
@@ -624,6 +635,20 @@ case "${1:-menu}" in
     menu) main_menu; exit 0 ;;
 esac
 LOCK_DIR=/tmp/openclash-multiport-install.lock
+if [ "$1" = install ] && [ "${2:-}" = --from-update ]; then
+    # Only the updater's direct child can claim this one-use handoff.
+    case "${3:-}" in "$BASE"/.oc-mp-update-??????) ;; *) fail '在线安装交接目录无效' ;; esac
+    [ -f "$LOCK_DIR/handoff" ] && [ -n "${PPID:-}" ] &&
+        [ "$(cat "$LOCK_DIR/handoff")" = "$(printf '%s\n' "$PPID" "$3")" ] &&
+        [ -f "$3/source-ready" ] && [ -d "$3/previous" ] || fail '在线安装交接无效'
+    rm "$LOCK_DIR/handoff" || fail '无法接管在线安装'
+    UPDATE_CHILD=1
+    UPDATE_WORK=$3
+    verify_required "$BASE" || fail '新版安装器所需文件或校验值缺失'
+    install_plugin || fail '部署新版文件失败'
+    : > "$UPDATE_WORK/committed"
+    exit 0
+fi
 mkdir "$LOCK_DIR" 2>/dev/null || fail '另一个安装或恢复操作正在执行'
 LOCK_HELD=$LOCK_DIR
 case "$1" in

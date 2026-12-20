@@ -42,8 +42,8 @@ class Router:
         self.script = SCRIPT
         for prefix in ('/etc/', '/usr/', '/www/', '/tmp/'):
             self.script = self.script.replace(prefix, self.router.as_posix() + prefix)
-        for op in ('enabled','running','stop','disable','enable','start'):
-            self.script = self.script.replace('"$SERVICE" ' + op, 'mock_procd "$SERVICE" ' + op)
+        self.script = re.sub(r'"\$SERVICE" (enabled|running|stop|disable|enable|start)\b',
+                             r'mock_procd "$SERVICE" \1', self.script)
         write(self.commands / 'mock_procd', """#!/bin/sh
 [ -f "$1" ] || exit 1
 case "$2" in
@@ -119,14 +119,28 @@ exec /usr/bin/cp "$@"
 ''')
         self.archive = base / 'release.tar.gz'
 
-    def release(self, tag='v1.0.2', bad=None):
+    def release(self, tag='v1.0.2', bad=None, extended=False):
         contents = {name: (ROOT / name).read_bytes() for name in FILES}
-        contents['install.sh'] = self.script.encode('utf-8')
+        script = self.script
+        if extended:
+            # Only the downloaded installer knows this extra deployment target.
+            self.extra = self.router / 'usr/share/openclash/new-feature.txt'
+            script = script.replace('\nFILES\n', '\nnew-feature.txt|' + self.extra.as_posix() + '\nFILES\n')
+            script = script.replace('install_plugin() {', '''install_plugin() {
+    [ -d "$LOCK_DIR" ] || return 1
+    if sh "$BASE/install.sh" install > "$MOCK_BASE/competing" 2>&1; then return 1; fi
+    grep -q '另一个安装或恢复操作正在执行' "$MOCK_BASE/competing" || return 1
+    echo 'release installer active' ''')
+            contents['new-feature.txt'] = b'from the new release\n'
+        if bad == 'script':
+            script += '\nif broken syntax\n'
+        contents['install.sh'] = script.encode('utf-8')
         contents['oc-proxy-multiport.js'] = contents['oc-proxy-multiport.js'].replace(b'v1.0.1', tag.encode())
         contents['backend/openclash_proxy_multiport.lua'] = contents['backend/openclash_proxy_multiport.lua'].replace(b'v1.0.1', tag.encode())
         contents['.editorconfig'] = b'new hidden source\n'
         contents['images/demo.txt'] = b'new nested source\n'
-        manifest = ''.join(hashlib.sha256(data).hexdigest() + '  ' + name + '\n' for name, data in contents.items())
+        manifest = ''.join(hashlib.sha256(data).hexdigest() + '  ' + name + '\n' for name, data in contents.items()
+                           if not (bad == 'unlisted' and name == 'new-feature.txt'))
         contents['SHA256SUMS'] = manifest.encode()
         if bad == 'checksum':
             contents['status.htm'] = b'tampered after checksumming'
@@ -146,14 +160,14 @@ exec /usr/bin/cp "$@"
                 item = tarfile.TarInfo('release/link'); item.type = tarfile.SYMTYPE; item.linkname = '/etc/passwd'
                 archive.addfile(item)
 
-    def run(self, *args, ok=True, stdin=None, **extra):
+    def run(self, *args, ok=True, stdin=None, script_name='install.sh', **extra):
         command_path = self.commands.as_posix()
         if os.name == 'nt':
             command_path = '/' + command_path[0].lower() + command_path[2:]
         env = dict(os.environ, HOME=self.home.as_posix(), MOCK_BASE=self.base.as_posix(), COLUMNS='120',
                    MOCK_ARCHIVE=self.archive.as_posix(), **extra)
         result = subprocess.run([SHELL, '-c', 'PATH="$1:/usr/bin:/bin"; export PATH; shift; exec sh "$@"',
-            'fixture', command_path, str(self.package / 'install.sh'), *args],
+            'fixture', command_path, str(self.package / script_name), *args],
             cwd=self.base, env=env, input=stdin.encode() if stdin else None, capture_output=True, timeout=45)
         output = (result.stdout + result.stderr).decode('utf-8', errors='replace')
         assert (result.returncode == 0) == ok, (args, result.returncode, output)
@@ -241,7 +255,7 @@ with tempfile.TemporaryDirectory(prefix='.installer-', dir=str(ROOT / 'tests')) 
     assert '避免降级' in t.run('update')
     assert t.source_state() == before_source and t.deployed_state() == before_deployed
 
-    for mode in ('offline', 'download', 'checksum', 'manifest', 'missing', 'traversal', 'symlink'):
+    for mode in ('offline', 'download', 'checksum', 'manifest', 'missing', 'traversal', 'symlink', 'script'):
         t = fixture(mode); t.release(bad=mode)
         before_source, before_deployed = t.source_state(), t.deployed_state()
         t.run('update', ok=False, MOCK_MODE=mode)
@@ -257,6 +271,43 @@ with tempfile.TemporaryDirectory(prefix='.installer-', dir=str(ROOT / 'tests')) 
         assert t.deployed_state() == before_deployed, mode + ': deployment rollback'
         assert (t.package / 'openclash-multiport-v1.0.1/.oc-mp-source-backup').is_file()
         assert '已恢复更新前' in output
+
+    t = fixture('handoff'); t.release(extended=True)
+    before_source, before_deployed = t.source_state(), t.deployed_state()
+    t.run('install', '--from-update', 'invalid', ok=False)
+    assert before_source == t.source_state() and before_deployed == t.deployed_state()
+    result = t.run('update')
+    assert 'release installer active' in result and t.extra.read_bytes() == b'from the new release\n'
+    assert (t.package / 'openclash-multiport-v1.0.1/install.sh').read_bytes() == before_source['install.sh']
+    assert len(list((t.home / 'openclash-multiport-back').glob('*'))) == 1
+
+    for mode in ('unlisted', 'start-failure', 'hook-existing'):
+        t = fixture('new-' + mode); t.release(extended=True, bad=mode)
+        t.run('install')
+        if mode == 'hook-existing':
+            write(t.extra, 'previous content\n')
+        before_source, before_deployed = t.source_state(), t.deployed_state()
+        result = t.run('update', ok=False, MOCK_MODE=mode, MOCK_HOOK_FAIL='1' if mode == 'hook-existing' else '0')
+        assert ('release installer active' in result) == (mode != 'unlisted')
+        assert t.source_state() == before_source and t.deployed_state() == before_deployed, mode
+        assert (t.base/'running').exists() and (t.base/'enabled').exists(), (mode, result)
+
+    # Bootstrap a five-file installation without replacing its original script before backup.
+    t = fixture('legacy'); t.release()
+    write(t.package / 'upgrade.sh', t.script)
+    write(t.package / 'install.sh', '#!/bin/sh\nexit 99\n')
+    for name, target in FILES.items():
+        if name in ('backend/oc-multiport', 'backend/openclash_multiport_failover.rb'):
+            (t.package / name).unlink()
+        else:
+            write(t.router / target, (t.package / name).read_text(encoding='utf-8'))
+    legacy = t.source_state()
+    t.run('update', script_name='upgrade.sh')
+    backup = t.package / 'openclash-multiport-v1.0.1'
+    assert (backup / 'install.sh').read_bytes() == legacy['install.sh']
+    assert all((t.router / target).read_bytes() == (t.package / name).read_bytes() for name, target in FILES.items())
+    assert (t.base/'running').exists() and (t.base/'enabled').exists()
+    print('PASS: new installer handoff, lock, extended file list, rollback and five-file upgrade')
 
     t = fixture('menu'); t.release()
     output = t.run(stdin='4\n')
