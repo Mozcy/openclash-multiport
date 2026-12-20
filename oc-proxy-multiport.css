@@ -436,10 +436,27 @@
 .oc #oc-mp-manager .oc-mp-group-nodes { margin-top: 10px; border-top: 1px solid var(--border-light); }
 .oc #oc-mp-manager .oc-mp-group-nodes > small { display: block; margin-top: 10px; }
 .oc #oc-mp-manager .oc-mp-group-line {
-    margin-top: 10px;
-    display: flex; align-items: center; gap: 6px; font-size: 13px; overflow-wrap: anywhere;
+    margin-top: 10px; font-size: 13px; overflow-wrap: anywhere;
+    display: grid; align-items: center; gap: 6px;
+    grid-template-columns: calc(var(--oc-mp-rank-width) + .3em) minmax(0, 1fr) auto auto;
 }
-.oc #oc-mp-manager .oc-mp-group-line > :first-child { flex: 1; min-width: 0; }
+.oc #oc-mp-manager .oc-mp-rank {
+    align-self: start; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.oc #oc-mp-manager .oc-mp-sort {
+    width: 34px; height: 34px; color: var(--text-secondary);
+}
+.oc #oc-mp-manager .oc-mp-sort svg { width: 17px; height: 17px; stroke-width: 4; pointer-events: none; }
+.oc #oc-mp-manager .oc-mp-sort:not(:disabled) {
+    cursor: grab; touch-action: none; user-select: none; -webkit-touch-callout: none;
+}
+.oc #oc-mp-manager .oc-mp-dragging {
+    position: relative; z-index: 1; background: var(--bg-white); border-radius: 6px;
+    box-shadow: 0 0 0 4px var(--bg-white), 0 0 0 5px var(--primary-color), 0 6px 16px rgba(0,0,0,.18);
+}
+.oc #oc-mp-manager .oc-mp-dragging .oc-mp-sort {
+    cursor: grabbing; color: var(--primary-color); border-color: var(--primary-color); background: var(--primary-a10);
+}
 .oc #oc-mp-manager .oc-mp-group-line small {
     display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 3px;
     color: var(--text-secondary); opacity: 1;

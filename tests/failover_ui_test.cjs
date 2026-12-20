@@ -95,12 +95,12 @@ async function testPicker() {
   assert.deepEqual(pending.map(p=>p.id), ['mp_1']);
   await finish('delay','mp_1',{node:'Backup',delay:80});
   assert.equal(row.children[2].textContent,'80 ms');
-  snapshot.ports.mp_1 = {current:'Backup',phase:'waiting',idle:23};
+  snapshot.ports.mp_1 = {current:'Backup',phase:'waiting',idle:3};
   await timers.shift()(); await tick();
   assert.equal(badge.textContent,'备');
   assert(badge.classList.contains('oc-mp-waiting'));
   assert(!badge.classList.contains('oc-mp-health-alert'));
-  assert(badge.getAttribute('data-oc-mp-tooltip').includes('23 / 60 秒'));
+  assert(badge.getAttribute('data-oc-mp-tooltip').includes('3 / 5 秒'));
   assert.strictEqual(other, $('rows').children[2]);
   assert(!pending.length);
   row.querySelector('[aria-label="编辑"]').click();
@@ -108,6 +108,8 @@ async function testPicker() {
   $('dialog').close();
   $('failover').click(); await tick();
   assert($('manager').open);
+  assert.deepEqual(['interval','timeout','failures','recoveries','idle','sample'].map(key => Number($(key).value)),
+    [10, 2000, 2, 1, 5, 5]);
   const group = () => $('groups').firstChild;
   const toggle = (box = group()) => box.querySelector('.oc-mp-group-toggle');
   const panel = (box = group()) => box.querySelector('.oc-mp-group-nodes');
@@ -134,6 +136,7 @@ async function testPicker() {
   toggle().click(); await tick();
   assert(!panel().hidden && panel().textContent.includes('Backup'));
   assert(panel().textContent.includes('正在使用'));
+  assert(panel().querySelector('.oc-mp-sort').disabled);
   const health = panel().querySelector('.oc-mp-health');
   assert.equal(health.textContent, '待检测');
   for (const [state, label] of [['up','健康'], ['down','故障'], ['missing','未加载'], ['unknown','待检测']]) {
@@ -154,8 +157,46 @@ async function testPicker() {
   $('node-done').click();
   assert(group().textContent.includes('Other'));
   assert.equal(group().querySelector('.oc-mp-count').textContent, '2 个节点');
-  panel().lastChild.querySelector('button').click();
-  assert(panel().querySelector('.oc-mp-group-line').textContent.includes('Other'));
+  const lines = () => Array.from(panel().querySelectorAll('.oc-mp-group-line'));
+  const order = () => lines().map(line => line.children[1].firstChild.textContent);
+  const grip = panel().lastChild.querySelector('.oc-mp-sort');
+  grip.scrollIntoView = () => {};
+  assert(!grip.disabled && grip.querySelector('svg'));
+  assert.equal(panel().lastChild.querySelectorAll('button').length, 2);
+  assert(lines().every(line => line.children[1].lastChild.matches('small[data-oc-health]')));
+  const send = (type, options) => grip.dispatchEvent(Object.assign(
+    new window.Event(type, {cancelable:true}), {pointerId:1, button:0, isPrimary:true}, options));
+  send('keydown',{key:'ArrowDown'});
+  assert.deepEqual(order(), ['Backup','Other']);
+  send('keydown',{key:'ArrowUp'});
+  assert.deepEqual(order(), ['Other','Backup']);
+  send('keydown',{key:'ArrowDown'});
+  assert.deepEqual(order(), ['Backup','Other']);
+  let captured;
+  grip.setPointerCapture = id => { captured = id; };
+  grip.hasPointerCapture = id => captured === id;
+  grip.releasePointerCapture = () => { captured = null; };
+  $('manager').scrollTop = 0;
+  $('manager').getBoundingClientRect = () => ({top:0,bottom:400});
+  lines().forEach(line => {
+    line.getBoundingClientRect = () => {
+      const top = 100 + lines().indexOf(line)*50;
+      return {top, bottom:top+40, height:40};
+    };
+  });
+  for (const end of ['pointercancel','cancel','pointerup']) {
+    send('pointerdown',{clientY:170});
+    send('pointermove',{clientY:120});
+    assert(grip.parentNode.classList.contains('oc-mp-dragging'));
+    assert(lines()[0].style.transform.includes('50px'));
+    if (end === 'cancel') assert(!$('manager').dispatchEvent(new window.Event('cancel',{cancelable:true})));
+    else send(end,{clientY:120});
+    assert(!captured && !grip.parentNode.classList.contains('oc-mp-dragging'));
+    assert(lines().every(line => !line.style.transform));
+    assert.deepEqual(order(),end === 'pointerup' ? ['Other','Backup'] : ['Backup','Other']);
+  }
+  assert.deepEqual(lines().map(line => line.firstChild.textContent), ['1.', '2.']);
+  assert(!calls.some(c=>c.action==='apply'));
   nameBox().querySelector('button').click();
   const input = nameBox().querySelector('input');
   input.value = '   ';
@@ -169,7 +210,7 @@ async function testPicker() {
   assert(!nameBox().querySelector('input') && !panel().hidden);
   const rename = calls.find(c=>c.action==='apply');
   assert.deepEqual(rename.groups,[{id:'fg_first',name:'Shared Two',nodes:['Backup']}]);
-  assert.equal(rename.settings.interval,30);
+  assert.equal(rename.settings.interval,10);
   assert.equal($('interval').value,'45');
   $('new-group').click();
   const second = $('groups').lastChild;
@@ -198,5 +239,10 @@ async function testPicker() {
   assert(panel().hidden && !panel().firstChild);
   assert.equal(group().querySelector('.oc-mp-count').textContent, '2 个节点');
   assert.equal(nameBox().querySelector('strong').textContent, 'Shared Two');
+  toggle().click();
+  assert.deepEqual(order(), ['Other','Backup']);
+  lines()[0].querySelector('.oc-mp-button').click();
+  assert.deepEqual(order(), ['Backup']);
+  assert(lines()[0].querySelector('.oc-mp-sort').disabled);
   console.log('PASS: polling, delay, tooltip, folding, inline rename, isolated save, validation, multi-select and ordering');
 })().catch(error=>{ console.error(error); process.exitCode=1; });

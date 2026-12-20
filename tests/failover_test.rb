@@ -12,11 +12,14 @@ end
 old = {'id'=>'mp_a', 'port'=>17893, 'node'=>'A', 'username'=>'test', 'password'=>'fixture',
        'host'=>'192.0.2.1', 'enabled'=>true}
 legacy = MP.validate([old])
-check(MP.validate_failover({}, legacy) == [[], MP::DEFAULTS])
+defaults = {'interval'=>10, 'timeout'=>2000, 'failures'=>2, 'recoveries'=>1, 'idle'=>5, 'sample'=>5}
+check(MP.validate_failover({}, legacy) == [[], defaults])
+saved = {'interval'=>30, 'timeout'=>5000, 'failures'=>3, 'recoveries'=>3, 'idle'=>60, 'sample'=>5}
+check(MP.validate_failover({'settings'=>saved}, legacy) == [[], saved])
 check(MP.listeners(legacy).first['proxy'] == 'A')
 entries = MP.validate([old.merge('failover'=>'fg_1'), old.merge('id'=>'mp_b','port'=>17894,'failover'=>'fg_1')])
 groups = [{'id'=>'fg_1','name'=>'Shared','nodes'=>%w[B C]}]
-data = {'entries'=>entries,'groups'=>groups,'revision'=>7,'settings'=>MP::DEFAULTS}
+data = {'entries'=>entries,'groups'=>groups,'revision'=>7,'settings'=>saved}
 config = {'proxies'=>%w[A B C].map { |n| {'name'=>n,'type'=>'ss'} },
           'proxy-groups'=>[{'name'=>'User','type'=>'select','proxies'=>['A']}], 'mixed-port'=>7893}
 live = %w[A B C].to_h { |n| [n,{'type'=>'Shadowsocks'}] }
@@ -52,6 +55,27 @@ def choose(m,live,confirmed=[])
     live[name]['now'] = selected
   end
 end
+# Without persisted settings, fail over on the second failure and wait for an idle sample after recovery.
+fresh = MP::Monitor.new(data.reject { |key, _| key == 'settings' })
+fresh.sync(generated, live)
+fresh.observe('A'=>false, 'B'=>true)
+choose(fresh, live)
+check(live[a]['now'] == 'A')
+fresh.observe('A'=>false, 'B'=>true)
+choose(fresh, live)
+check(live[a]['now'] == 'B')
+fresh.observe('A'=>true)
+check(fresh.waiting?)
+fresh.sample(0, {'connections'=>[]})
+check(fresh.confirmations.empty?)
+fresh.sample(5, {'connections'=>[]})
+check(fresh.confirmations == ['A'])
+choose(fresh, live)
+check(live[a]['now'] == 'B')
+choose(fresh, live, ['A'])
+check(live[a]['now'] == 'A' && live[b]['now'] == 'A')
+
+# Previously saved thresholds and the longer idle window still apply.
 3.times { m.observe('A'=>nil,'B'=>true,'C'=>true) }
 2.times { m.observe('A'=>false) }
 choose(m,live)

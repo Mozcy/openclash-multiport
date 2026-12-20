@@ -90,6 +90,7 @@
       });
       root.addEventListener('focusin', function (event) { var el = target(event.target); if (el) show(el); });
       root.addEventListener('focusout', hide);
+      root.addEventListener('pointerdown', function () { if (cancelSort) hide(); });
       root.addEventListener('click', hide);
       root.addEventListener('close', hide, true);
       document.addEventListener('keydown', function (event) { if (event.key === 'Escape') hide(); }, true);
@@ -169,7 +170,7 @@
       }
       return result;
     }
-    var groups = [], settings = {interval:30, timeout:5000, failures:3, recoveries:3, idle:60, sample:5};
+    var groups = [], settings = {interval:10, timeout:2000, failures:2, recoveries:1, idle:5, sample:5};
     var selected = {}, runtime = {}, health = {}, draft = [], picking = null, choices = [];
     var expandedGroups = new Set(), nameEdits = new Map();
     var catalog = new Map(), rowMap = new Map(), pollTimer, managerEpoch = 0;
@@ -277,6 +278,96 @@
         paintHealth(label, label.getAttribute('data-oc-health'));
       });
     }
+    var cancelSort = null;
+    function sortHandle(panel, g, line, name) {
+      var grip = button('拖动排序');
+      grip.classList.add('oc-mp-sort');
+      grip.title = '拖动排序，或按 ↑ ↓ 调整优先级';
+      grip.setAttribute('aria-label', '调整优先级：' + name);
+      grip.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+      grip.disabled = g.nodes.length < 2;
+      function move(to) {
+        var from = g.nodes.indexOf(name);
+        if (to === from || to < 0 || to >= g.nodes.length) return;
+        var target = panel.querySelectorAll('.oc-mp-group-line')[to];
+        g.nodes.splice(from, 1); g.nodes.splice(to, 0, name);
+        panel.insertBefore(line, to < from ? target : target.nextSibling);
+        panel.querySelectorAll('.oc-mp-rank').forEach(function (rank, i) { rank.textContent = (i + 1) + '.'; });
+      }
+      grip.addEventListener('keydown', function (event) {
+        if (cancelSort || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+        event.preventDefault();
+        move(g.nodes.indexOf(name) + (event.key === 'ArrowUp' ? -1 : 1));
+        grip.focus();
+        grip.scrollIntoView({block:'nearest'});
+      });
+      grip.addEventListener('pointerdown', function (event) {
+        if (grip.disabled || cancelSort || event.button !== 0 || !event.isPrimary) return;
+        event.preventDefault();
+        var manager = $('manager'), id = event.pointerId, y = event.clientY, frame;
+        var rows = Array.from(panel.querySelectorAll('.oc-mp-group-line'));
+        var boxes = rows.map(function (row) { return row.getBoundingClientRect(); });
+        var from = rows.indexOf(line), to = from, start = boxes[from], scroll = manager.scrollTop;
+        // Preview against the original row centers, including wrapped names and dialog scrolling.
+        function preview() {
+          var dy = y - event.clientY + manager.scrollTop - scroll;
+          dy = Math.max(boxes[0].top - start.top, Math.min(boxes[boxes.length - 1].bottom - start.bottom, dy));
+          line.style.transform = 'translateY(' + dy + 'px)';
+          var next = from;
+          while (next > 0 && start.top + dy < boxes[next-1].top + boxes[next-1].height / 2) next--;
+          while (next < rows.length - 1 && start.bottom + dy > boxes[next+1].top + boxes[next+1].height / 2) next++;
+          if (next !== to) {
+            to = next;
+            var step = start.height + boxes[1].top - boxes[0].bottom;
+            rows.forEach(function (row, i) {
+              if (i !== from) row.style.transform = i >= to && i < from ? 'translateY(' + step + 'px)' :
+                i <= to && i > from ? 'translateY(-' + step + 'px)' : '';
+            });
+          }
+        }
+        function track() {
+          frame = null;
+          if (!line.isConnected || !manager.open) return cancel();
+          var bounds = manager.getBoundingClientRect(), before = manager.scrollTop;
+          var offset = before - scroll;
+          if (y < bounds.top + 32 && boxes[0].top - offset < bounds.top + 8) manager.scrollTop -= 8;
+          if (y > bounds.bottom - 32 && boxes[boxes.length - 1].bottom - offset > bounds.bottom - 8) manager.scrollTop += 8;
+          preview();
+          if (manager.scrollTop !== before) frame = window.requestAnimationFrame(track);
+        }
+        function drag(e) {
+          if (e.pointerId !== id) return;
+          y = e.clientY;
+          if (!frame) track();
+        }
+        function finish(e) {
+          if (e && e.pointerId !== id) return;
+          if (frame) window.cancelAnimationFrame(frame);
+          grip.removeEventListener('pointermove', drag);
+          grip.removeEventListener('pointerup', finish);
+          grip.removeEventListener('pointercancel', finish);
+          grip.removeEventListener('lostpointercapture', finish);
+          window.removeEventListener('blur', cancel);
+          if (grip.hasPointerCapture(id)) grip.releasePointerCapture(id);
+          cancelSort = null;
+          var drop = e && e.type === 'pointerup' && line.isConnected && manager.open;
+          if (drop) { y = e.clientY; preview(); }
+          line.classList.remove('oc-mp-dragging');
+          rows.forEach(function (row) { row.style.transform = ''; });
+          if (drop) move(to);
+        }
+        function cancel() { finish(); }
+        grip.setPointerCapture(id);
+        cancelSort = cancel;
+        line.classList.add('oc-mp-dragging');
+        grip.addEventListener('pointermove', drag);
+        grip.addEventListener('pointerup', finish);
+        grip.addEventListener('pointercancel', finish);
+        grip.addEventListener('lostpointercapture', finish);
+        window.addEventListener('blur', cancel);
+      });
+      return grip;
+    }
     function drawGroupNodes(panel, g, reason) {
       if (reason) {
         var note = document.createElement('small'); note.textContent = reason + '后再删除。';
@@ -286,22 +377,19 @@
         var empty = document.createElement('small'); empty.textContent = '尚未选择备用节点';
         panel.appendChild(empty);
       }
+      panel.style.setProperty('--oc-mp-rank-width', String(g.nodes.length).length + 'ch');
       g.nodes.forEach(function (name, i) {
         var line = document.createElement('div'); line.className = 'oc-mp-group-line';
-        var info = document.createElement('div'); info.textContent = (i+1) + '. ' + name;
+        var rank = document.createElement('span'); rank.className = 'oc-mp-rank';
+        rank.textContent = (i + 1) + '.'; line.appendChild(rank);
+        var info = document.createElement('div'); info.textContent = name;
         var meta = document.createElement('small'); meta.setAttribute('data-oc-health', name);
         meta.appendChild(document.createElement('span'));
         var status = document.createElement('span'); status.className = 'oc-mp-health';
         meta.appendChild(status);
         info.appendChild(meta); line.appendChild(info);
-        [-1,1].forEach(function (step) {
-          var move = action(step < 0 ? '↑' : '↓', function () {
-            g.nodes.splice(i, 1); g.nodes.splice(i + step, 0, name); drawGroups();
-          });
-          move.title = step < 0 ? '提高优先级' : '降低优先级';
-          move.disabled = !g.nodes[i + step]; line.appendChild(move);
-        });
-        line.appendChild(action('移除', function () { g.nodes.splice(i,1); drawGroups(); }));
+        line.appendChild(sortHandle(panel, g, line, name));
+        line.appendChild(action('移除', function () { g.nodes.splice(g.nodes.indexOf(name), 1); drawGroups(); }));
         panel.appendChild(line);
       });
     }
@@ -363,6 +451,7 @@
       return wrap;
     }
     function drawGroups() {
+      if (cancelSort) cancelSort();
       var list = $('groups'); list.textContent = draft.length ? '' : '尚无备用组';
       draft.forEach(function (g, index) {
         var box = document.createElement('section'); box.className = 'oc-mp-group';
@@ -379,6 +468,7 @@
         toggle.classList.add('oc-mp-group-toggle');
         toggle.setAttribute('aria-controls', panel.id);
         function syncPanel() {
+          if (cancelSort) cancelSort();
           var open = expandedGroups.has(g.id);
           toggle.setAttribute('aria-expanded', String(open));
           toggle.title = open ? '收起节点' : '展开节点';
@@ -425,8 +515,14 @@
       drawGroups(); $('groups').lastChild.querySelector('input').focus();
     });
     $('manager-close').addEventListener('click', function () { $('manager').close(); });
-    $('manager').addEventListener('cancel', function (event) { if (busy) event.preventDefault(); });
-    $('manager').addEventListener('close', function () { managerEpoch++; });
+    $('manager').addEventListener('cancel', function (event) {
+      if (busy || cancelSort) event.preventDefault();
+      if (cancelSort) cancelSort();
+    });
+    $('manager').addEventListener('close', function () {
+      if (cancelSort) cancelSort();
+      managerEpoch++;
+    });
     $('manager-save').addEventListener('click', async function () {
       var next = {}, names = new Set(), errorBox = $('manager-error'); errorBox.textContent = '';
       if (Object.keys(settings).some(function (key) {
@@ -545,6 +641,7 @@
       var paths = {
         '保存组名称': 'm4 12 5 5L20 6',
         '展开节点': 'm9 5 7 7-7 7',
+        '拖动排序': 'M8 5h.01M16 5h.01M8 12h.01M16 12h.01M8 19h.01M16 19h.01',
         '复制认证信息': 'M7 10V7a5 5 0 0 1 10 0v3 M5 10h14v11H5z M12 14v3',
         '复制': 'M9 9h11v11H9z M15 5V3H3v12h2',
         '编辑': 'm15 5 4 4 M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 6z',
@@ -555,7 +652,9 @@
       svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '1.7');
       svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round'); svg.setAttribute('aria-hidden', 'true');
       var path = document.createElementNS(ns, 'path'); path.setAttribute('d', paths[text === '编辑组名称' ? '编辑' : text]);
-      svg.appendChild(path); b.appendChild(svg); b.addEventListener('click', action); return b;
+      svg.appendChild(path); b.appendChild(svg);
+      if (action) b.addEventListener('click', action);
+      return b;
     }
     function defaultInfo() {
       var el = document.getElementById('_mix_proxy');

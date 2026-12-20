@@ -2,7 +2,7 @@
 module OCMultiport
   SELECT_PREFIX = 'oc-mp-failover-'
   REPORT = '/tmp/oc-multiport-status.json'
-  DEFAULTS = {'interval'=>30, 'timeout'=>5000, 'failures'=>3, 'recoveries'=>3, 'idle'=>60, 'sample'=>5}.freeze
+  DEFAULTS = {'interval'=>10, 'timeout'=>2000, 'failures'=>2, 'recoveries'=>1, 'idle'=>5, 'sample'=>5}.freeze
   LIMITS = {'interval'=>1..3600, 'timeout'=>100..30000, 'failures'=>1..30, 'recoveries'=>1..30,
             'idle'=>1..86400, 'sample'=>1..300}.freeze
   module_function

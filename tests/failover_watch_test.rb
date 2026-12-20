@@ -14,7 +14,7 @@ module OCMultiport
       when '/proxies'
         return {'proxies'=>$live}
       when /delay\?/
-        raise unless path.end_with?('&timeout=5000')
+        raise unless path.end_with?('&timeout=2000')
         name = path.split('/')[2]
         $mutex.synchronize do
           $active += 1
