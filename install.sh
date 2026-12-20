@@ -3,6 +3,7 @@
 set -eu
 umask 077
 BASE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+SERVICE=/etc/init.d/oc-multiport
 STATUS=/usr/lib/lua/luci/view/openclash/status.htm
 CUSTOM=/etc/openclash/custom/openclash_custom_overwrite.sh
 BACKUP_ROOT=${HOME:-/root}/openclash-multiport-back
@@ -234,6 +235,8 @@ oc-proxy-multiport.css|/www/luci-static/resources/openclash/css/oc-proxy-multipo
 oc-proxy-multiport.js|/www/luci-static/resources/openclash/js/oc-proxy-multiport.js
 backend/openclash_proxy_multiport.lua|/usr/lib/lua/luci/controller/openclash_proxy_multiport.lua
 backend/openclash_proxy_multiport.rb|/usr/share/openclash/openclash_proxy_multiport.rb
+backend/openclash_multiport_failover.rb|/usr/share/openclash/openclash_multiport_failover.rb
+backend/oc-multiport|/etc/init.d/oc-multiport
 FILES
 }
 targets() {
@@ -318,6 +321,26 @@ end
 File.binwrite(path, text)
 RUBY
 }
+stop_watch() {
+    if [ -x "$SERVICE" ]; then
+        "$SERVICE" stop || return 1
+        "$SERVICE" disable || return 1
+    fi
+    rm -f /tmp/oc-multiport-status.json || return 1
+}
+start_watch() {
+    [ -f "$SERVICE" ] || return 0
+    chmod 755 "$SERVICE" || return 1
+    "$SERVICE" enable || return 1
+    "$SERVICE" start || return 1
+}
+begin_local() {
+    [ -z "$UPDATE_MUTATING" ] || return 0
+    UPDATE_WORK=$(mktemp -d "$BASE/.oc-mp-update-XXXXXX") || return 1
+    save_deployed || return 1
+    : > "$UPDATE_WORK/deploying" || return 1
+    UPDATE_MUTATING=1
+}
 install_plugin() {
     for command in ruby curl uci; do
         command -v "$command" >/dev/null 2>&1 || fail "缺少 OpenClash 运行依赖：$command"
@@ -331,7 +354,11 @@ install_plugin() {
         [ -s "$BASE/$source" ] || fail "安装包缺少：$source"
     done || return 1
     ruby -c "$BASE/backend/openclash_proxy_multiport.rb" >/dev/null || return 1
+    ruby -c "$BASE/backend/openclash_multiport_failover.rb" >/dev/null || return 1
+    sh -n "$BASE/backend/oc-multiport" || return 1
     backup_current || return 1
+    begin_local || return 1
+    stop_watch || return 1
     files | while IFS='|' read -r source target; do
         mkdir -p "$(dirname "$target")" || exit 1
         cp "$BASE/$source" "$target" || exit 1
@@ -340,6 +367,8 @@ install_plugin() {
     hook install || return 1
     [ ! -f "$LEGACY" ] || rm -f "$LEGACY" || return 1
     refresh_luci || return 1
+    start_watch || return 1
+    UPDATE_MUTATING=''
     echo '安装完成，请重新登录 LuCI，并按 Ctrl+F5 刷新。'
 }
 source_item() {
@@ -417,11 +446,17 @@ download_release() {
     (cd "$RELEASE_DIR" && sha256sum -c SHA256SUMS) || fail '更新包 SHA256 校验失败，当前文件未修改'
     sh -n "$RELEASE_DIR/install.sh" || fail '更新包安装脚本语法错误'
     ruby -c "$RELEASE_DIR/backend/openclash_proxy_multiport.rb" >/dev/null || fail '更新包 Ruby 语法错误'
+    sh -n "$RELEASE_DIR/backend/oc-multiport" || fail '服务脚本语法错误'
+    ruby -c "$RELEASE_DIR/backend/openclash_multiport_failover.rb" >/dev/null || fail '后台检测脚本语法错误'
     package_version=$(source_version "$RELEASE_DIR")
     [ "$package_version" = unknown ] || [ "$package_version" = "$latest" ] || fail '源码版本与发布标签不一致'
 }
 save_deployed() {
     mkdir "$UPDATE_WORK/deployed" || return 1
+    if [ -x "$SERVICE" ]; then
+        if "$SERVICE" enabled; then : > "$UPDATE_WORK/enabled" || return 1; fi
+        if "$SERVICE" running; then : > "$UPDATE_WORK/running" || return 1; fi
+    fi
     targets | while IFS= read -r target; do
         [ ! -L "$target" ] || exit 1
         [ ! -e "$target" ] || { [ -f "$target" ] && cp -p "$target" "$UPDATE_WORK/deployed/$(basename "$target")"; } || exit 1
@@ -453,11 +488,14 @@ rollback_update() {
         mv "$item" "$BASE/" || return 1
     done
     if [ -f "$UPDATE_WORK/deploying" ]; then
+        stop_watch || return 1
         targets | while IFS= read -r target; do
             saved=$UPDATE_WORK/deployed/$(basename "$target")
             if [ -f "$saved" ]; then cp -p "$saved" "$target" || exit 1
             else rm -f "$target" || exit 1; fi
         done || return 1
+        if [ -f "$UPDATE_WORK/enabled" ]; then "$SERVICE" enable || return 1; fi
+        if [ -f "$UPDATE_WORK/running" ]; then "$SERVICE" start || return 1; fi
         refresh_luci || return 1
     fi
     UPDATE_MUTATING=''
@@ -512,6 +550,8 @@ restore_backup() {
         command -v ruby >/dev/null 2>&1 || fail '移除覆写步骤需要 OpenClash 的 Ruby'
     fi
     backup_current
+    begin_local
+    stop_watch
     if [ "$restore_kind" = original ]; then
         [ ! -f "$CUSTOM" ] || hook remove
         files | while IFS='|' read -r source target; do
@@ -533,6 +573,8 @@ restore_backup() {
         done
     fi
     refresh_luci
+    start_watch
+    UPDATE_MUTATING=''
     echo "已恢复：$choice。请重新登录 LuCI，并按 Ctrl+F5 刷新。"
     echo '恢复仅回退文件；端口数据和当前内核运行配置保持不变。'
 }

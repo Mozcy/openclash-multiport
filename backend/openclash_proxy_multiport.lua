@@ -4,6 +4,7 @@ module("luci.controller.openclash_proxy_multiport", package.seeall)
 function index()
     local page = entry({"admin", "services", "openclash_multiport"}, call("action_state"))
     page.leaf = false
+    entry({"admin", "services", "openclash_multiport", "runtime"}, call("action_runtime")).leaf = true
     page.acl_depends = {"luci-app-openclash"}
     entry({"admin", "services", "openclash_multiport", "state"}, call("action_state")).leaf = true
     entry({"admin", "services", "openclash_multiport", "apply"}, post("action_apply")).leaf = true
@@ -67,6 +68,23 @@ local function worker(command, payload)
     http.header("Cache-Control", "no-store")
     http.prepare_content("application/json")
     http.write(output)
+end
+
+-- Read only the daemon's small, atomically published, credential-free snapshot.
+function action_runtime()
+    local fs = require "nixio.fs"
+    local http = require "luci.http"
+    local path = "/tmp/oc-multiport-status.json"
+    local stat = fs.lstat(path)
+    if stat and stat.type == "reg" and stat.uid == 0 and os.time() - stat.mtime < 20 then
+        local data = fs.readfile(path)
+        if data then
+            http.header("Cache-Control", "no-store")
+            http.prepare_content("application/json")
+            return http.write(data)
+        end
+    end
+    return reply(200, {ok=true, paused=true})
 end
 
 function action_state()

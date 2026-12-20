@@ -342,7 +342,9 @@
   <section id="oc-multiport" class="sub-card oc-mp-card" aria-label="代理配置" data-api-base="<%=url("admin", "services", "openclash_multiport")%>" data-api-token="<%=luci.dispatcher.context.authtoken%>">
     <div class="oc-mp-header">
       <div class="card-title">代理配置 <span id="oc-mp-count" class="oc-mp-count">0 个端口</span></div>
-      <div class="oc-mp-actions"><button type="button" id="oc-mp-refresh" class="oc-mp-button oc-mp-refresh" title="分别刷新已启用代理的 Mihomo 节点延迟"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg><span id="oc-mp-refresh-label">刷新延迟</span></button><button type="button" id="oc-mp-add" class="oc-mp-button oc-mp-primary">＋ 新增端口</button></div>
+      <div class="oc-mp-actions">
+        <button type="button" id="oc-mp-failover" class="oc-mp-button oc-mp-refresh" aria-haspopup="dialog"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4c5 0 5 12 10 12h4m-4-4 4 4-4 4M3 18h4c1.5 0 2.5-1 3-2m4-8c1-1.5 2-2 3-2h4m-4-4 4 4-4 4"/></svg>故障转移</button>
+        <button type="button" id="oc-mp-refresh" class="oc-mp-button oc-mp-refresh" title="分别刷新已启用代理的 Mihomo 节点延迟"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg><span id="oc-mp-refresh-label">刷新延迟</span></button><button type="button" id="oc-mp-add" class="oc-mp-button oc-mp-primary">＋ 新增端口</button></div>
     </div>
     <div id="oc-mp-message" class="oc-mp-notice" role="status" aria-live="polite" hidden></div>
     <div class="oc-proxy-body">
@@ -369,6 +371,16 @@
               <button type="button" id="oc-mp-choose-node" class="oc-mp-button" aria-haspopup="dialog" aria-controls="oc-mp-node-dialog"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>选择节点</button>
             </div>
           </div>
+          <div class="oc-mp-node-field">
+            <label for="oc-mp-binding">故障转移组</label>
+            <div class="oc-mp-node-input-row">
+              <span class="oc-mp-binding-input">
+                <input id="oc-mp-binding" value="不启用" readonly aria-haspopup="dialog" aria-controls="oc-mp-group-dialog" autocomplete="off">
+                <button type="button" id="oc-mp-clear-binding" class="oc-mp-button" hidden aria-label="清除故障转移组" title="清除分组，仅使用出口节点"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></svg></button>
+              </span>
+              <button type="button" id="oc-mp-choose-group" class="oc-mp-button" aria-haspopup="dialog" aria-controls="oc-mp-group-dialog"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8l10-5ZM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>选择分组</button>
+            </div>
+          </div>
           <label>认证账号<input id="oc-mp-username" value="Clash" placeholder="Clash" required maxlength="128" autocomplete="off" spellcheck="false"></label>
           <label>认证密码
             <div class="oc-mp-password-field">
@@ -387,9 +399,38 @@
         </div>
       </div>
     </dialog>
+    <dialog id="oc-mp-manager" class="oc-mp-dialog" aria-labelledby="oc-mp-manager-title">
+      <div class="oc-mp-dialog-heading">
+        <strong id="oc-mp-manager-title">故障转移</strong>
+        <button type="button" id="oc-mp-new-group" class="oc-mp-button">＋ 新增备用组</button>
+      </div>
+      <div id="oc-mp-groups"></div>
+      <strong>全局健康检查</strong>
+      <div class="oc-mp-settings">
+        <label>检查间隔（秒）<input id="oc-mp-interval" type="number" min="1" max="3600" required></label>
+        <label>检测超时（毫秒）<input id="oc-mp-timeout" type="number" min="100" max="30000" required></label>
+        <label>连续失败（次）<input id="oc-mp-failures" type="number" min="1" max="30" required></label>
+        <label>连续恢复（次）<input id="oc-mp-recoveries" type="number" min="1" max="30" required></label>
+        <label>空闲回切（秒）<input id="oc-mp-idle" type="number" min="1" max="86400" required></label>
+        <label>流量采样间隔（秒）<input id="oc-mp-sample" type="number" min="1" max="300" required></label>
+      </div>
+      <p id="oc-mp-manager-error" role="alert"></p>
+      <div class="oc-mp-actions oc-mp-dialog-actions">
+        <button type="button" id="oc-mp-manager-close" class="oc-mp-button">取消</button>
+        <button type="button" id="oc-mp-manager-save" class="oc-mp-button oc-mp-primary">保存并应用</button>
+      </div>
+    </dialog>
+    <dialog id="oc-mp-group-dialog" class="oc-mp-node-dialog" aria-labelledby="oc-mp-group-title">
+      <div class="oc-mp-picker-heading">
+        <div class="oc-mp-picker-identity"><strong id="oc-mp-group-title">选择故障转移组</strong><span id="oc-mp-group-count" class="oc-mp-count"></span></div>
+        <button type="button" id="oc-mp-group-close" class="oc-mp-button" aria-label="关闭分组选择" title="关闭"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <div id="oc-mp-group-grid" class="oc-mp-node-grid" aria-label="可选故障转移组"></div>
+    </dialog>
     <dialog id="oc-mp-node-dialog" class="oc-mp-node-dialog" aria-labelledby="oc-mp-node-title">
       <div class="oc-mp-picker-heading">
         <div class="oc-mp-picker-identity"><strong id="oc-mp-node-title">选择出口节点</strong><span id="oc-mp-node-count" class="oc-mp-count">0 个节点</span></div>
+        <button type="button" id="oc-mp-node-done" hidden class="oc-mp-button oc-mp-primary">确认选择</button>
         <button type="button" id="oc-mp-node-close" class="oc-mp-button" aria-label="关闭节点选择" title="关闭"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
       <div class="oc-mp-picker-toolbar">

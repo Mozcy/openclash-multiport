@@ -21,6 +21,8 @@
 | 增删改、开关、复制、节点选择、延迟调度 | `oc-proxy-multiport.js` |
 | LuCI 路由、登录/POST 校验、JSON 响应 | `backend/openclash_proxy_multiport.lua` |
 | YAML、listener 合并、内核校验/加载、持久化、检测 | `backend/openclash_proxy_multiport.rb` |
+| 备用组、独立 select、后台健康和空闲采样 | `backend/openclash_multiport_failover.rb`，由主 Ruby 文件加载 |
+| procd 服务注册及进程管理 | `backend/oc-multiport` |
 | 环境检查、菜单、安装、备份及恢复 | `install.sh` |
 
 调用关系：页面 → Lua 接口 → Ruby → Mihomo / 配置文件。Ruby 还由 OpenClash 的自定义覆写脚本调用 `merge`，负责重新生成配置时恢复入口。
@@ -45,8 +47,10 @@
 - 数据仍使用 `/etc/openclash/custom/oc-multiport.json`，listener 前缀仍为 `oc-mp-managed-`，API 路径仍为 `openclash_multiport`。
 - 安装菜单包含本地安装/更新、在线更新、恢复备份、退出；版本信息和操作分区展示，长信息需换行对齐。三类操作结果与错误统一放入独立信息框，不重复输出运行环境；框下“按 [ Enter ] 返回菜单”右对齐。环境检查始终保留。首次只备份原页面，更新时备份已部署文件；部署备份按时间升序选择，同秒序号按数值升序。取消恢复直接返回菜单。
 - 在线更新只下载本仓库最新正式 Release，保持标签、源码版本和校验清单一致，不降级。先校验归档路径、文件类型、SHA256 及脚本语法，再完整备份当前源码到项目内的版本目录；排除历史备份、`.git` 和更新临时目录，不覆盖同版本旧备份。
-- 在线更新持有同一安装锁，下载后直接安装；替换/安装失败需恢复源码和部署文件，恢复失败保留现场。菜单恢复仍针对时间目录中的部署备份。更新流程沿用五文件部署映射，未来变更映射或安装步骤时同步检查在线更新与回滚，不能让新源码和部署不一致。
-- 恢复仅回退文件，保留端口数据和当前内核运行配置；不要把文件恢复描述成已立即撤销运行中的代理端口。
+- 在线更新持有同一安装锁，下载后直接安装；替换/安装失败需恢复源码和部署文件，恢复失败保留现场。菜单恢复仍针对时间目录中的部署备份。更新流程沿用七文件部署映射，未来变更映射或安装步骤时同步检查在线更新与回滚，不能让新源码和部署不一致。
+- 故障转移只用于显式绑定的自定义端口。保留用户策略和 GLOBAL 选择，按入口 ID 生成独立 select，清理时同时核对名称与归属标记。健康按节点共享，空闲基线按 listener 隔离。仅用选择器 PUT 并回读确认切换。网络探测不持应用锁，写选择前在锁内复查配置代次。
+- 手动延迟检测不得修改后台计数。连接统计缺失、异常或主节点不再健康时重建空闲窗口。状态只写内存和 /tmp，运行摘要禁止包含认证、控制器密钥和连接详情。页面轮询仅更新对应单元格。
+- 更新前停止并禁用旧服务，部署失败恢复服务状态。恢复无服务脚本的历史备份或原版必须移除服务。恢复仅回退文件，保留端口数据和当前内核运行配置；不要把文件恢复描述成已立即撤销运行中的代理端口。
 
 ## 版本管理
 
@@ -63,6 +67,8 @@
 ```sh
 node --check oc-proxy-multiport.js
 sh -n install.sh
+sh -n backend/oc-multiport
+ruby -c backend/openclash_multiport_failover.rb
 ruby -c backend/openclash_proxy_multiport.rb
 luac -p backend/openclash_proxy_multiport.lua
 ```

@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance watch
+    procd_set_param command /usr/bin/ruby -E UTF-8 /usr/share/openclash/openclash_proxy_multiport.rb watch
+    procd_set_param respawn 3600 5 0
+    procd_set_param term_timeout 10
+    procd_close_instance
+}
+
+service_stopped() {
+    rm -f /tmp/oc-multiport-status.json
+}

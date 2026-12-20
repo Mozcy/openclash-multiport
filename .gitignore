@@ -1,0 +1,7 @@
+tests/node_modules/
+tests/.installer-*/
+openclash-multiport-v*/
+openclash-multiport-unknown*/
+openclash-multiport-back/
+.oc-mp-update-*/
+.oc-mp-release

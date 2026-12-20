@@ -1,6 +1,13 @@
 // OpenClash Multiport v1.0.1
 (function () {
   'use strict';
+  // This deferred script runs after OpenClash's preview markup is parsed and
+  // before LuCI scans [data-tab] at DOMContentLoaded. These text buttons are
+  // managed by config_upload.js, not LuCI panes. Keep their data-tab values.
+  document.querySelectorAll('#sub-struct-tabs.oc-tpl-tabs, #tpl-tabs.oc-tpl-tabs').forEach(function (group) {
+    group.setAttribute('data-initialized', 'true');
+  });
+
   function init() {
     var root = document.getElementById('oc-multiport');
     if (!root || root.getAttribute('data-oc-mp-initialized') === 'true') return;
@@ -130,6 +137,7 @@
         failure.conflict = result.conflict === true;
         throw failure;
       }
+      if (action === 'runtime') return result;
       if (action === 'nodes') {
         if (typeof result.config !== 'string' || !Array.isArray(result.nodes) || !result.nodes.every(function (n) {
           return n && typeof n.name === 'string' && typeof n.type === 'string' && typeof n.available === 'boolean' &&
@@ -161,21 +169,344 @@
       }
       return result;
     }
-    function accept(result) { entries = result.entries; revision = result.revision; ready = true; $('message').hidden = true; }
+    var groups = [], settings = {interval:30, timeout:5000, failures:3, recoveries:3, idle:60, sample:5};
+    var selected = {}, runtime = {}, health = {}, draft = [], picking = null, choices = [];
+    var expandedGroups = new Set(), nameEdits = new Map();
+    var catalog = new Map(), rowMap = new Map(), pollTimer, managerEpoch = 0;
+    var phases = {primary:'主', backup:'备', fault:'故障', paused:'待同步'};
+    var descriptions = {primary:'主节点工作中', backup:'备用节点工作中', waiting:'等待空闲回切', fault:'后台健康检查判定全部候选节点不可用', paused:'等待后台服务或内核同步'};
+    var healthLabels = {up:'健康', down:'故障', missing:'未加载', unknown:'待检测'};
+    function healthState(name, node) {
+      if (node && !node.available) return 'missing';
+      var state = health[name];
+      return Object.prototype.hasOwnProperty.call(healthLabels, state) ? state : 'unknown';
+    }
+    function paintHealth(label, name, node) {
+      var state = healthState(name, node);
+      if (label.getAttribute('data-oc-state') === state) return;
+      label.setAttribute('data-oc-state', state);
+      label.textContent = healthLabels[state];
+    }
+    function accept(result) {
+      entries = result.entries; revision = result.revision; ready = true; $('message').hidden = true;
+      groups = result.groups || []; settings = result.settings || settings;
+      selected = result.selected || {}; runtime = {}; health = {};
+      window.clearTimeout(pollTimer);
+      if (entries.some(function (e) { return e.enabled && e.failover; })) pollTimer = window.setTimeout(poll, 0);
+    }
+    function working(cell, e) {
+      if (!e.enabled || !e.failover) { cell.textContent = e.node; return; }
+      var status = runtime[e.id] || {}, phase = status.phase || 'paused';
+      var group = groups.find(function (g) { return g.id === e.failover; });
+      // The selector can retain its last choice even when all probes fail.
+      var current = selected[e.id], name = current || '—';
+      var role = current === e.node ? 'primary' : group && group.nodes.includes(current) ? 'backup' : null;
+      var badgeType = role || (phase === 'fault' ? 'fault' : 'paused');
+      var waiting = role === 'backup' && phase === 'waiting';
+      var main = waiting ? '已恢复' : healthLabels[healthState(e.node)];
+      var state = phase === 'fault' || phase === 'paused' || waiting ? phase : role || 'paused';
+      var tip = ['主节点：' + e.node, '当前节点：' + name, '故障转移组：' + (group ? group.name : '-'),
+        '主节点状态：' + main, '当前状态：' + descriptions[state],
+        '空闲时间：' + (status.idle || 0) + ' / ' + settings.idle + ' 秒'].join('\n');
+      if (!cell.firstChild) {
+        var wrap = document.createElement('div'); wrap.className = 'oc-mp-working';
+        wrap.appendChild(document.createElement('span'));
+        var badge = document.createElement('span'); badge.tabIndex = 0;
+        wrap.appendChild(badge); cell.appendChild(wrap);
+      }
+      var label = cell.firstChild.firstChild, tag = cell.firstChild.lastChild;
+      if (label.textContent !== name) label.textContent = name;
+      if (tag.textContent !== phases[badgeType]) tag.textContent = phases[badgeType];
+      var classes = 'oc-mp-phase oc-mp-' + badgeType;
+      if (role && phase === 'fault') classes += ' oc-mp-health-alert';
+      if (waiting) classes += ' oc-mp-waiting';
+      if (tag.className !== classes) tag.className = classes;
+      if (tag.getAttribute('data-oc-mp-tooltip') !== tip) {
+        tag.title = tip;
+        tag.setAttribute('aria-label', phases[badgeType] + '，' + descriptions[state]);
+      }
+    }
+    async function poll() {
+      var version = revision, data;
+      try {
+        if (busy) return;
+        try { data = await request('runtime'); } catch (error) { data = {paused:true}; }
+        if (version !== revision || busy) return;
+        if (!data.paused && version !== data.revision) {
+          if (data.revision > version) message('配置已在其他页面更新，请刷新页面。');
+          data = {paused:true};
+        }
+        runtime = data.ports || {}; health = data.health || {};
+        entries.forEach(function (e) {
+          if (!e.enabled || !e.failover) return;
+          var status = runtime[e.id], old = selected[e.id];
+          if (status) selected[e.id] = status.current;
+          if (status && (old !== status.current || (!e.applied && status.current))) {
+            e.applied = !!status.current;
+            delete latencies[e.id];
+            refreshDelays(e.id);
+          }
+          working(rowMap.get(e.id).children[1], e);
+        });
+        if ($('manager').open) updateHealth();
+      } finally {
+        if (version === revision) pollTimer = window.setTimeout(poll, 3000);
+      }
+    }
+    function paintDelay(id) {
+      var row = rowMap.get(id);
+      if (!row) return;
+      var cell = row.children[2]; cell.textContent = '';
+      cell.removeAttribute('title'); cell.removeAttribute('data-oc-mp-tooltip');
+      latencyCell(cell, id);
+    }
+    function action(text, fn) {
+      var btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'oc-mp-button'; btn.textContent = text;
+      btn.addEventListener('click', fn); return btn;
+    }
+    function updateHealth() {
+      $('groups').querySelectorAll('[data-oc-health]').forEach(function (el) {
+        var name = el.getAttribute('data-oc-health'), n = catalog.get(name);
+        var state = nodeDelays[name], delay = state ? state.delay : n && n.delay;
+        var text = (n && n.type || '-') + ' · ' + (delay ? delay + ' ms' : '-');
+        if (el.firstChild.textContent !== text) el.firstChild.textContent = text;
+        paintHealth(el.lastChild, name, n);
+      });
+      if (picking) $('node-grid').querySelectorAll('[data-oc-health]').forEach(function (label) {
+        paintHealth(label, label.getAttribute('data-oc-health'));
+      });
+    }
+    function drawGroupNodes(panel, g, reason) {
+      if (reason) {
+        var note = document.createElement('small'); note.textContent = reason + '后再删除。';
+        panel.appendChild(note);
+      }
+      if (!g.nodes.length) {
+        var empty = document.createElement('small'); empty.textContent = '尚未选择备用节点';
+        panel.appendChild(empty);
+      }
+      g.nodes.forEach(function (name, i) {
+        var line = document.createElement('div'); line.className = 'oc-mp-group-line';
+        var info = document.createElement('div'); info.textContent = (i+1) + '. ' + name;
+        var meta = document.createElement('small'); meta.setAttribute('data-oc-health', name);
+        meta.appendChild(document.createElement('span'));
+        var status = document.createElement('span'); status.className = 'oc-mp-health';
+        meta.appendChild(status);
+        info.appendChild(meta); line.appendChild(info);
+        [-1,1].forEach(function (step) {
+          var move = action(step < 0 ? '↑' : '↓', function () {
+            g.nodes.splice(i, 1); g.nodes.splice(i + step, 0, name); drawGroups();
+          });
+          move.title = step < 0 ? '提高优先级' : '降低优先级';
+          move.disabled = !g.nodes[i + step]; line.appendChild(move);
+        });
+        line.appendChild(action('移除', function () { g.nodes.splice(i,1); drawGroups(); }));
+        panel.appendChild(line);
+      });
+    }
+    function groupName(g) {
+      var wrap = document.createElement('div'); wrap.className = 'oc-mp-group-name';
+      function showName(focus) {
+        nameEdits.delete(g.id);
+        wrap.textContent = '';
+        var title = document.createElement('strong');
+        title.textContent = g.name || '未命名备用组'; title.title = title.textContent;
+        var edit = button('编辑组名称', function () { editName(true); });
+        wrap.appendChild(title); wrap.appendChild(edit);
+        if (focus) edit.focus();
+      }
+      function editName(focus) {
+        wrap.textContent = '';
+        var input = document.createElement('input');
+        input.value = nameEdits.has(g.id) ? nameEdits.get(g.id) : g.name;
+        input.maxLength = 64; input.placeholder = '备用组名称'; input.setAttribute('aria-label', '备用组名称');
+        nameEdits.set(g.id, input.value);
+        var error = document.createElement('span');
+        error.className = 'oc-mp-name-error'; error.setAttribute('role', 'alert');
+        input.addEventListener('input', function () { nameEdits.set(g.id, input.value); error.textContent = ''; });
+        async function saveName() {
+          if (busy) return;
+          var name = input.value.trim();
+          if (!name || draft.some(function (other) {
+            return other !== g && other.name.toLowerCase() === name.toLowerCase();
+          })) {
+            error.textContent = name ? '备用组名称重复' : '请填写备用组名称';
+            input.focus(); return;
+          }
+          var saved = groups.find(function (item) { return item.id === g.id; });
+          if (saved && saved.name !== name) {
+            // A rename must not submit pending node, group or timer changes.
+            var renamed = groups.map(function (item) {
+              return item.id === g.id ? Object.assign({}, item, {name:name}) : item;
+            });
+            try {
+              if (!await persist(entries, renamed)) return;
+            } catch (failure) {
+              error.textContent = failure.message; input.focus(); return;
+            }
+          }
+          g.name = name; showName(true);
+        }
+        var confirm = button('保存组名称', saveName);
+        confirm.classList.add('oc-mp-name-confirm');
+        input.addEventListener('keydown', function (event) {
+          if (event.isComposing || event.keyCode === 229) return;
+          if (event.key === 'Enter') { event.preventDefault(); saveName(); }
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); showName(true); }
+        });
+        wrap.appendChild(input); wrap.appendChild(confirm); wrap.appendChild(error);
+        if (focus) { input.focus(); if (input.select) input.select(); }
+      }
+      if (nameEdits.has(g.id)) editName(false);
+      else showName(false);
+      return wrap;
+    }
+    function drawGroups() {
+      var list = $('groups'); list.textContent = draft.length ? '' : '尚无备用组';
+      draft.forEach(function (g, index) {
+        var box = document.createElement('section'); box.className = 'oc-mp-group';
+        var head = document.createElement('div'); head.className = 'oc-mp-group-head';
+        var panel = document.createElement('div'); panel.className = 'oc-mp-group-nodes';
+        panel.id = 'oc-mp-group-nodes-' + g.id;
+        var used = entries.filter(function (e) { return e.failover === g.id; });
+        var reason = used.length ? '端口 ' + used.map(function (e) { return e.port; }).join('、') + ' 正在使用，请先解除绑定' : '';
+        var toggle = button('展开节点', function () {
+          if (expandedGroups.has(g.id)) expandedGroups.delete(g.id);
+          else expandedGroups.add(g.id);
+          syncPanel(); updateHealth();
+        });
+        toggle.classList.add('oc-mp-group-toggle');
+        toggle.setAttribute('aria-controls', panel.id);
+        function syncPanel() {
+          var open = expandedGroups.has(g.id);
+          toggle.setAttribute('aria-expanded', String(open));
+          toggle.title = open ? '收起节点' : '展开节点';
+          toggle.setAttribute('aria-label', toggle.title);
+          panel.hidden = !open;
+          panel.textContent = '';
+          if (open) drawGroupNodes(panel, g, reason);
+        }
+        var count = document.createElement('span'); count.className = 'oc-mp-count';
+        count.textContent = g.nodes.length ? g.nodes.length + ' 个节点' : '无节点';
+        head.appendChild(count);
+        head.appendChild(groupName(g));
+        head.appendChild(action('选择节点', function () {
+          picking = g; choices = g.nodes.slice(); openNodePicker();
+        }));
+        var remove = button('删除', function () {
+          expandedGroups.delete(g.id); nameEdits.delete(g.id); draft.splice(index, 1); drawGroups();
+        }, true);
+        if (reason) { remove.disabled = true; remove.title = reason; }
+        head.appendChild(remove); head.appendChild(toggle);
+        box.appendChild(head); box.appendChild(panel);
+        syncPanel(); list.appendChild(box);
+      });
+      updateHealth();
+    }
+    $('failover').addEventListener('click', async function () {
+      var epoch = ++managerEpoch;
+      expandedGroups.clear(); nameEdits.clear();
+      draft = groups.map(function (g) { return {id:g.id, name:g.name, nodes:g.nodes.slice()}; });
+      Object.keys(settings).forEach(function (key) { $(key).value = settings[key]; });
+      $('manager-error').textContent = ''; catalog.clear(); nodeDelays = Object.create(null);
+      drawGroups(); $('manager').showModal();
+      try {
+        var result = await request('nodes');
+        if (epoch === managerEpoch) {
+          result.nodes.forEach(function (n) { catalog.set(n.name, n); }); updateHealth();
+        }
+      } catch (error) { if (epoch === managerEpoch) $('manager-error').textContent = error.message; }
+    });
+    $('new-group').addEventListener('click', function () {
+      var id = 'fg_' + Date.now() + '_' + Math.random().toString(36).slice(2,8);
+      draft.push({id:id, name:'', nodes:[]});
+      nameEdits.set(id, '');
+      drawGroups(); $('groups').lastChild.querySelector('input').focus();
+    });
+    $('manager-close').addEventListener('click', function () { $('manager').close(); });
+    $('manager').addEventListener('cancel', function (event) { if (busy) event.preventDefault(); });
+    $('manager').addEventListener('close', function () { managerEpoch++; });
+    $('manager-save').addEventListener('click', async function () {
+      var next = {}, names = new Set(), errorBox = $('manager-error'); errorBox.textContent = '';
+      if (Object.keys(settings).some(function (key) {
+        next[key] = Number($(key).value); return !$(key).reportValidity();
+      })) return;
+      try {
+        var updated = draft.map(function (g) {
+          var name = (nameEdits.has(g.id) ? nameEdits.get(g.id) : g.name).trim();
+          if (!name || names.has(name.toLowerCase())) throw new Error('请填写不重复的备用组名称。');
+          names.add(name.toLowerCase());
+          if (!g.nodes.length) throw new Error('请为每组至少选择一个备用节点。');
+          return Object.assign({}, g, {name:name});
+        });
+        if (await persist(entries, updated, next)) $('manager').close();
+      } catch (error) { errorBox.textContent = error.message; }
+    });
+    $('node-done').addEventListener('click', function () {
+      if (!picking) return;
+      picking.nodes = choices.slice(); nodeList.forEach(function (n) { catalog.set(n.name, n); });
+      $('node-dialog').close(); drawGroups();
+    });
+    var bindingId = '';
+    function setBinding(id) {
+      bindingId = id || '';
+      var group = groups.find(function (g) { return g.id === bindingId; });
+      $('binding').value = group ? group.name : bindingId ? '分组不存在，请重新选择' : '不启用';
+      $('clear-binding').hidden = !bindingId;
+    }
+    function chooseGroup(id) {
+      setBinding(id);
+      $('error').textContent = '';
+      $('group-dialog').close();
+    }
+    function renderGroupCards() {
+      var grid = $('group-grid');
+      $('group-count').textContent = groups.length + ' 个分组';
+      grid.textContent = '';
+      if (!groups.length) {
+        var empty = document.createElement('div'); empty.className = 'oc-mp-node-empty';
+        empty.textContent = '暂无分组，请先在「故障转移」中新增备用组。';
+        grid.appendChild(empty);
+      }
+      groups.forEach(function (g) {
+        var conflict = g.nodes.includes($('node').value);
+        var item = pickerCard(g.name, '选择分组', g.id === bindingId, conflict);
+        var info = document.createElement('span'); info.className = 'oc-mp-node-detail';
+        info.textContent = g.nodes.length + ' 个备用节点' + (conflict ? ' · 已含主节点' : '');
+        if (conflict) item.card.title = '出口节点不能同时作为备用节点';
+        item.select.appendChild(info);
+        item.select.addEventListener('click', function () { chooseGroup(g.id); });
+        grid.appendChild(item.card);
+      });
+      grid.scrollTop = 0;
+    }
+    function openGroupPicker() {
+      if (busy || $('group-dialog').open) return;
+      renderGroupCards();
+      $('group-dialog').showModal();
+      var grid = $('group-grid');
+      var target = grid.querySelector('.oc-mp-node-chosen button:enabled') || grid.querySelector('button:enabled');
+      (target || $('group-close')).focus();
+    }
+
     function hasPendingProbes() { return Object.keys(latencies).some(function (id) { return latencies[id].pending; }); }
     function controls() {
       var refreshing = hasPendingProbes();
+      $('failover').disabled = !ready || busy;
+      $('manager-save').disabled = $('manager-close').disabled = busy;
+      $('manager').inert = busy;
       $('add').disabled = !ready || busy;
       $('refresh').disabled = !ready || busy || refreshing;
       $('refresh').classList.toggle('oc-mp-refreshing', refreshing);
       $('refresh').setAttribute('aria-busy', String(refreshing));
       $('refresh-label').textContent = refreshing ? '刷新中…' : '刷新延迟';
-      ['confirm', 'cancel', 'cancel-x', 'choose-node'].forEach(function (id) { $(id).disabled = busy; });
+      ['confirm', 'cancel', 'cancel-x', 'choose-node', 'choose-group', 'clear-binding'].forEach(function (id) { $(id).disabled = busy; });
       $('confirm').textContent = busy ? '正在应用…' : '保存并应用';
     }
-    async function persist(next) {
+    async function persist(next, updatedGroups, updatedSettings) {
       if (!ready || busy) return false;
-      var previousEntries = entries, changedProbes = [];
+      var previousEntries = entries, previousSelection = selected, changedProbes = [];
       // An edit ends startup detection, including a default probe waiting for
       // OpenClash status. Only this apply's changed rows may start afterwards.
       initialProbes = [];
@@ -189,13 +520,13 @@
       });
       busy = true; $('message').hidden = true; controls(); render();
       try {
-        accept(await request('apply', { revision: revision, entries: next }));
+        accept(await request('apply', { revision: revision, entries: next, groups: updatedGroups || groups, settings: updatedSettings || settings }));
         Object.keys(latencies).forEach(function (id) {
           if (id !== 'default' && !entries.some(function (e) { return e.id === id; })) delete latencies[id];
         });
         entries.forEach(function (e) {
           var old = previousEntries.find(function (p) { return p.id === e.id; });
-          var changed = !old || ['host', 'port', 'node', 'username', 'password', 'enabled'].some(function (key) { return old[key] !== e[key]; });
+          var changed = !old || previousSelection[e.id] !== selected[e.id] || ['failover', 'host', 'port', 'node', 'username', 'password', 'enabled'].some(function (key) { return old[key] !== e[key]; });
           if (!changed) return;
           delete latencies[e.id];
           if (e.enabled && e.applied !== false) changedProbes.push(e.id);
@@ -212,6 +543,8 @@
       b.className = 'icon-btn oc-mp-icon-button' + (danger ? ' oc-mp-danger' : '');
       b.title = text; b.setAttribute('aria-label', text);
       var paths = {
+        '保存组名称': 'm4 12 5 5L20 6',
+        '展开节点': 'm9 5 7 7-7 7',
         '复制认证信息': 'M7 10V7a5 5 0 0 1 10 0v3 M5 10h14v11H5z M12 14v3',
         '复制': 'M9 9h11v11H9z M15 5V3H3v12h2',
         '编辑': 'm15 5 4 4 M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15l-1 6z',
@@ -221,7 +554,7 @@
       svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('width', '14'); svg.setAttribute('height', '14');
       svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '1.7');
       svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round'); svg.setAttribute('aria-hidden', 'true');
-      var path = document.createElementNS(ns, 'path'); path.setAttribute('d', paths[text] || paths['编辑']);
+      var path = document.createElementNS(ns, 'path'); path.setAttribute('d', paths[text === '编辑组名称' ? '编辑' : text]);
       svg.appendChild(path); b.appendChild(svg); b.addEventListener('click', action); return b;
     }
     function defaultInfo() {
@@ -256,6 +589,7 @@
     }
     function defaultRow(body) {
       var info = defaultInfo(), tr = document.createElement('tr');
+      rowMap.set('default', tr);
       tr.className = 'oc-mp-default-row';
       function cell(text) { var td = document.createElement('td'); if (text) td.textContent = text; tr.appendChild(td); return td; }
       var label = cell(), address = document.createElement('span'); address.className = 'oc-mp-address'; address.textContent = info.address; label.appendChild(address);
@@ -277,14 +611,14 @@
       cell().appendChild(actions); body.appendChild(tr);
     }
     function render() {
-      var body = $('rows'); body.textContent = '';
+      rowMap.clear(); var body = $('rows'); body.textContent = '';
       $('count').textContent = (entries.length + 1) + ' 个端口';
       defaultRow(body);
       entries.forEach(function (e) {
         var tr = document.createElement('tr');
         function cell(s) { var td = document.createElement('td'); if (s !== undefined) td.textContent = s; tr.appendChild(td); return td; }
         var label = cell(), addr = document.createElement('span'); addr.className = 'oc-mp-address'; addr.textContent = e.host + ':' + e.port; label.appendChild(addr);
-        cell(e.node); latencyCell(cell(), e.id); cell().appendChild(stateSwitch(e));
+        rowMap.set(e.id, tr); working(cell(), e); latencyCell(cell(), e.id); cell().appendChild(stateSwitch(e));
         var actions = document.createElement('div'); actions.className = 'oc-mp-row-actions';
         actions.appendChild(button('复制', function (event) { copy(addr.textContent, event.currentTarget); }));
         var authButton = button('复制认证信息', function (event) {
@@ -354,7 +688,7 @@
             revision: revision, epoch: probeEpoch, state: state});
         }
       });
-      controls(); render(); drainProbes();
+      controls(); ids.forEach(paintDelay); drainProbes();
     }
     function currentProbe(job) {
       return job.epoch === probeEpoch && job.revision === revision && latencies[job.id] === job.state;
@@ -391,6 +725,9 @@
         var result = await request('delay', {id: job.id, host: job.host, revision: job.revision});
         if (!currentProbe(job)) return;
         if (job.id === 'default' && defaultInfo().address !== job.address) { delete latencies[job.id]; return; }
+        if (selected[job.id] && result.node && selected[job.id] !== result.node) {
+          job.state.note = '出口已变化，等待同步'; return;
+        }
         job.state.delay = result.delay; job.state.node = result.node;
         job.state.note = result.note || '';
       } catch (error) {
@@ -399,7 +736,7 @@
         }
       } finally {
         if (currentProbe(job)) { job.state.pending = false; delete job.state.previous; }
-        activeProbes--; drainProbes(); controls(); render();
+        activeProbes--; drainProbes(); controls(); paintDelay(job.id);
       }
     }
     function pickerMessage(text) {
@@ -419,6 +756,29 @@
         return !query || [n.name, n.type, n.server || '', ip && ip.ip || n.ip || ''].join(' ').toLowerCase().includes(query);
       });
     }
+    function pickerCard(label, actionLabel, chosen, blocked) {
+      var card = document.createElement('article'); card.className = 'oc-mp-node-card';
+      card.classList.toggle('oc-mp-node-chosen', chosen);
+      card.classList.toggle('oc-mp-node-unavailable', !!blocked);
+      var select = document.createElement('button'); select.type = 'button'; select.className = 'oc-mp-node-select';
+      select.disabled = !!blocked; select.setAttribute('aria-pressed', String(chosen));
+      select.setAttribute('aria-label', actionLabel + ' ' + label);
+      var titleRow = document.createElement('span'); titleRow.className = 'oc-mp-node-title-row';
+      var name = document.createElement('strong'); name.className = 'oc-mp-node-name'; name.textContent = label; name.title = label; titleRow.appendChild(name);
+      if (chosen) {
+        var ns = 'http://www.w3.org/2000/svg', check = document.createElementNS(ns, 'svg');
+        check.setAttribute('class', 'oc-mp-node-check'); check.setAttribute('viewBox', '0 0 24 24');
+        check.setAttribute('width', '18'); check.setAttribute('height', '18'); check.setAttribute('aria-hidden', 'true');
+        check.setAttribute('fill', 'none'); check.setAttribute('stroke', 'currentColor'); check.setAttribute('stroke-width', '1.8');
+        check.setAttribute('stroke-linecap', 'round'); check.setAttribute('stroke-linejoin', 'round');
+        var circle = document.createElementNS(ns, 'circle'); circle.setAttribute('cx', '12'); circle.setAttribute('cy', '12'); circle.setAttribute('r', '9');
+        var path = document.createElementNS(ns, 'path'); path.setAttribute('d', 'm8 12 3 3 5-6');
+        check.appendChild(circle); check.appendChild(path); titleRow.appendChild(check);
+      }
+      select.appendChild(titleRow);
+      card.appendChild(select);
+      return {card:card, select:select};
+    }
     function renderNodes() {
       var grid = $('node-grid'), scrollTop = grid.scrollTop, active = document.activeElement;
       var focusedCard = active && grid.contains(active) ? active.closest('.oc-mp-node-card') : null;
@@ -428,36 +788,31 @@
       var shown = visibleNodes(), selected = $('node').value;
       $('node-count').textContent = (shown.length === nodeList.length ? nodeList.length : shown.length + ' / ' + nodeList.length) + ' 个节点';
       $('node-config').textContent = nodeConfig ? '当前配置：' + nodeConfig : '';
-      $('node-selected').textContent = selected ? '已选：' + selected : '尚未选择节点';
+      $('node-selected').textContent = picking ? '已选 ' + choices.length + ' 个备用节点' : selected ? '已选：' + selected : '尚未选择节点';
       if (nodeLoading || !shown.length) {
         var empty = document.createElement('div'); empty.className = 'oc-mp-node-empty';
         empty.textContent = nodeLoading ? '正在读取当前配置中的节点…' : nodeList.length ? '没有匹配的节点' : '当前配置没有可展示的代理节点';
         grid.appendChild(empty); pickerControls(); return;
       }
       shown.forEach(function (n) {
-        var card = document.createElement('article'); card.className = 'oc-mp-node-card';
+        var chosen = picking ? choices.includes(n.name) : n.name === selected;
+        var blocked = !n.available || (picking && n.eligible === false);
+        var item = pickerCard(n.name, '选择节点', chosen, blocked);
+        var card = item.card, select = item.select;
         card.setAttribute('data-node-name', n.name);
-        card.classList.toggle('oc-mp-node-chosen', n.name === selected);
-        card.classList.toggle('oc-mp-node-unavailable', !n.available);
-        var select = document.createElement('button'); select.type = 'button'; select.className = 'oc-mp-node-select';
-        select.disabled = !n.available; select.setAttribute('aria-pressed', String(n.name === selected));
-        select.setAttribute('aria-label', '选择节点 ' + n.name);
-        var titleRow = document.createElement('span'); titleRow.className = 'oc-mp-node-title-row';
-        var name = document.createElement('strong'); name.className = 'oc-mp-node-name'; name.textContent = n.name; name.title = n.name; titleRow.appendChild(name);
-        if (n.name === selected) {
-          var ns = 'http://www.w3.org/2000/svg', check = document.createElementNS(ns, 'svg');
-          check.setAttribute('class', 'oc-mp-node-check'); check.setAttribute('viewBox', '0 0 24 24');
-          check.setAttribute('width', '18'); check.setAttribute('height', '18'); check.setAttribute('aria-hidden', 'true');
-          check.setAttribute('fill', 'none'); check.setAttribute('stroke', 'currentColor'); check.setAttribute('stroke-width', '1.8');
-          check.setAttribute('stroke-linecap', 'round'); check.setAttribute('stroke-linejoin', 'round');
-          var circle = document.createElementNS(ns, 'circle'); circle.setAttribute('cx', '12'); circle.setAttribute('cy', '12'); circle.setAttribute('r', '9');
-          var path = document.createElementNS(ns, 'path'); path.setAttribute('d', 'm8 12 3 3 5-6');
-          check.appendChild(circle); check.appendChild(path); titleRow.appendChild(check);
-        }
-        select.appendChild(titleRow);
         var protocol = document.createElement('span'); protocol.className = 'oc-mp-node-protocol';
         var type = document.createElement('span'); type.className = 'oc-mp-node-type'; type.textContent = (n.type || '-').toUpperCase(); protocol.appendChild(type);
-        if (!n.available) { var unavailable = document.createElement('span'); unavailable.className = 'oc-mp-node-offline'; unavailable.textContent = '未加载'; protocol.appendChild(unavailable); }
+        if (picking && !blocked) {
+          var status = document.createElement('span'); status.className = 'oc-mp-health';
+          status.setAttribute('data-oc-health', n.name); paintHealth(status, n.name, n);
+          protocol.appendChild(status);
+        } else if (blocked) {
+          var unavailable = document.createElement('span'); unavailable.className = 'oc-mp-node-offline';
+          if (!n.available) {
+            unavailable.classList.add('oc-mp-health'); paintHealth(unavailable, n.name, n);
+          } else unavailable.textContent = '不可绑定';
+          protocol.appendChild(unavailable);
+        }
         select.appendChild(protocol);
         function detail(label, text, title) {
           var line = document.createElement('span'); line.className = 'oc-mp-node-detail';
@@ -469,9 +824,13 @@
         var ip = nodeIPs[n.name];
         detail('IP', ip && ip.pending ? '解析中…' : ip && ip.ip || n.ip || '-', '节点服务器的 DNS 解析结果；不是出口 IP，也不保证是实际连接地址');
         select.addEventListener('click', function () {
+          if (picking) {
+            if (chosen) choices.splice(choices.indexOf(n.name), 1);
+            else choices.push(n.name);
+            renderNodes(); return;
+          }
           $('node').value = n.name; $('error').textContent = ''; $('node-dialog').close();
         });
-        card.appendChild(select);
         var metrics = document.createElement('div'); metrics.className = 'oc-mp-node-metrics';
         var state = nodeDelays[n.name], delay = state ? state.delay : n.delay;
         var tag = document.createElement('button'); tag.type = 'button'; tag.className = 'oc-mp-delay-tag';
@@ -560,6 +919,8 @@
     }
     function openNodePicker() {
       if (busy) return;
+      $('node-done').hidden = !picking;
+      $('node-title').textContent = picking ? '选择备用节点' : '选择出口节点';
       $('node-search').value = ''; $('node-dialog').showModal(); $('node-search').focus(); loadNodes();
     }
     function generatePassword() {
@@ -596,6 +957,7 @@
       var next = 17893; while (defaultInfo().port === next || entries.some(function (x) { return x.port === next; })) next++;
       $('port').value = e ? e.port : next; $('node').value = e ? e.node : '';
       $('username').value = e && typeof e.username === 'string' ? e.username : 'Clash';
+      setBinding(e && e.failover);
       $('password').value = e ? (e.password || '') : generatePassword();
       setPasswordVisible(false);
       $('dialog').showModal(); $('host').focus();
@@ -634,12 +996,28 @@
       if (defaultInfo().port === port || entries.some(function (x) { return x.port === port && x.id !== editing; })) { $('error').textContent = '该端口已存在，请选择其他端口。'; return; }
       if (!editing && entries.length >= 100) { $('error').textContent = '最多添加 100 个入口。'; return; }
       var e = { id: editing || ('mp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)), label: label, host: host, port: port, node: node, username: username, password: password, enabled: editing ? entries.find(function (x) { return x.id === editing; }).enabled : true };
+      if (bindingId) e.failover = bindingId;
+      if (groups.some(function (g) { return g.id === e.failover && g.nodes.includes(node); })) {
+        $('error').textContent = '出口节点不能同时作为备用节点。'; return;
+      }
       if (!valid(e)) { $('error').textContent = '端口须为 1024 到 65535 之间的整数。'; return; }
       var next = editing ? entries.map(function (x) { return x.id === editing ? e : x; }) : entries.concat([e]);
       try { if (await persist(next)) $('dialog').close(); }
       catch (error) { $('error').textContent = error.message; }
     });
     $('toggle-password').addEventListener('click', function () { setPasswordVisible($('password').type === 'password'); });
+    $('choose-group').addEventListener('click', openGroupPicker);
+    $('binding').addEventListener('click', openGroupPicker);
+    $('binding').addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openGroupPicker(); }
+    });
+    $('clear-binding').addEventListener('click', function () {
+      setBinding('');
+      $('error').textContent = '';
+      $('binding').focus();
+    });
+    $('group-close').addEventListener('click', function () { $('group-dialog').close(); });
+    $('group-dialog').addEventListener('close', function () { $('choose-group').focus(); });
     $('choose-node').addEventListener('click', openNodePicker);
     $('node').addEventListener('click', openNodePicker);
     $('node-search').addEventListener('input', renderNodes);
@@ -647,7 +1025,9 @@
     $('node-refresh').addEventListener('click', function () { refreshNodeDelays(); });
     $('node-close').addEventListener('click', function () { $('node-dialog').close(); });
     $('node-dialog').addEventListener('close', function () {
-      nodeEpoch++; nodeJobs = []; nodeLoading = false; $('choose-node').focus();
+      nodeEpoch++; nodeJobs = []; nodeLoading = false;
+      if (!picking) $('choose-node').focus();
+      picking = null;
     });
     $('dialog').addEventListener('close', function () { setPasswordVisible(false); });
     $('dialog').addEventListener('cancel', function (event) { if (busy) event.preventDefault(); });
@@ -669,7 +1049,11 @@
       scheduleAutomaticProbes();
     }).catch(function (error) { message(error.message); });
     // Reuse the real mixed-port address updated by OpenClash's existing status script.
-    var observer = new MutationObserver(function () { render(); runInitialProbes(); });
+    var observer = new MutationObserver(function () {
+      var old = rowMap.get('default'), body = $('rows');
+      if (old) { defaultRow(body); body.replaceChild(rowMap.get('default'), old); }
+      runInitialProbes();
+    });
     ['_mix_proxy', '_clash'].forEach(function (id) {
       var el = document.getElementById(id);
       if (el) observer.observe(el, { childList: true, characterData: true, subtree: true });

@@ -11,6 +11,7 @@ module OCMultiport
   DELAY_URL = 'https://www.gstatic.com/generate_204'
   class Failure < StandardError; end
   class Conflict < Failure; end
+  class ProbeFailure < Failure; end
   module_function
 
   # JSON is a YAML subset. Safe loading rejects objects and aliases; only plain
@@ -40,7 +41,7 @@ module OCMultiport
       20.times do
         @path = File.join(directory, "#{Array(prefix).join}#{Process.pid}-#{rand(1 << 60)}")
         begin
-          @file = File.open(@path, File::RDWR|File::CREAT|File::EXCL, 0600)
+          @file = File.open(@path, File::RDWR|File::CREAT|File::EXCL, 0600).binmode
           return
         rescue Errno::EEXIST
         end
@@ -51,8 +52,9 @@ module OCMultiport
     def write(value); @file.write(value); end
     def flush; @file.flush; end
     def fsync; @file.fsync; end
+    def close; @file.close if @file && !@file.closed?; end
     def close!
-      @file.close if @file && !@file.closed?
+      close
       File.unlink(@path) if @path && File.exist?(@path)
     end
   end
@@ -141,6 +143,7 @@ module OCMultiport
       tmp.write(content)
       tmp.flush
       tmp.fsync
+      tmp.close
       File.rename(tmp.path, path)
     ensure
       tmp.close!
@@ -167,7 +170,7 @@ module OCMultiport
     ids, ports = [], []
     entries.map do |raw|
       raise Failure, '入口数据格式错误' unless raw.is_a?(Hash)
-      e = raw.select { |k, _| %w[id host port node username password enabled].include?(k) }
+      e = raw.select { |k, _| %w[id host port node username password enabled failover].include?(k) }
       %w[id host node username password].each do |key|
         raise Failure, '请完整填写地址、节点、账号和密码' unless e[key].is_a?(String) && !e[key].empty? && e[key].bytesize <= 1024
         raise Failure, '字段不能包含换行或控制字符' if e[key].match?(/[\x00-\x1f\x7f]/)
@@ -188,11 +191,11 @@ module OCMultiport
   def listeners(entries)
     entries.select { |e| e['enabled'] }.map do |e|
       {'name'=>PREFIX + e['id'], 'type'=>'mixed', 'listen'=>e['host'], 'port'=>e['port'],
-       'udp'=>true, 'proxy'=>e['node'], 'users'=>[{'username'=>e['username'], 'password'=>e['password']}]}
+       'udp'=>true, 'proxy'=>outlet(e), 'users'=>[{'username'=>e['username'], 'password'=>e['password']}]}
     end
   end
 
-  def merge(config, entries)
+  def merge(config, entries, groups=[])
     result = Marshal.load(Marshal.dump(config))
     existing = result.fetch('listeners', [])
     raise Failure, '原配置 listeners 格式错误' unless existing.is_a?(Array)
@@ -200,7 +203,8 @@ module OCMultiport
     reserved = %w[port socks-port mixed-port redir-port tproxy-port].map { |k| result[k].to_i }.reject(&:zero?)
     reserved += existing.filter_map { |l| l.is_a?(Hash) ? Integer(l['port'], exception: false) : nil }
     entries.each { |e| raise Failure, "端口 #{e['port']} 与 OpenClash 已有端口冲突" if reserved.include?(e['port']) }
-    result['listeners'] = existing + listeners(entries)
+    omitted = reconcile_selectors(result, entries, groups)
+    result['listeners'] = existing + listeners(entries.reject { |e| omitted.include?(e['id']) })
     result
   end
 
@@ -220,6 +224,9 @@ module OCMultiport
       end
       output, _, status = capture(*options, stdin_data: "header = #{encode('Authorization: Bearer ' + secret)}\n")
       text, _, code = output.rpartition("\n")
+      if status.success? && endpoint.include?('/delay?') && %w[503 504].include?(code)
+        raise ProbeFailure, '节点连接失败或测速超时'
+      end
       raise Failure, '无法连接内核接口，请确认 OpenClash 已运行' unless status.success? && code.to_i.between?(200,299)
       text.empty? ? {} : decode(text)
     ensure
@@ -282,7 +289,9 @@ module OCMultiport
       next unless leaf.call(name, n)
       records[name] ||= {'name'=>name, 'type'=>n['type'].to_s.upcase, 'server'=>nil, 'port'=>nil, 'ip'=>nil}
     end
+    eligible = concrete(config)
     records.each do |name, n|
+      n['eligible'] = eligible.include?(name)
       info = live[name]
       n['available'] = !!(info && leaf.call(name, info))
       last = info.is_a?(Hash) && info['history'].is_a?(Array) ? info['history'].last : nil
@@ -366,7 +375,19 @@ module OCMultiport
       e['applied'] = available && (entry['enabled'] ? active.include?(expected) && listening?(entry) : !active.any? { |l| l['name'] == PREFIX + entry['id'] })
       e
     end
-    {'ok'=>true, 'revision'=>data['revision'], 'entries'=>current}
+    view(data, current, config, available)
+  end
+
+  def view(data, current, config, available=true)
+    selected = {}
+    if available && current.any? { |e| e['enabled'] && e['failover'] }
+      live = api(config, 'GET', '/proxies', nil, 5).fetch('proxies')
+      current.each do |e|
+        selected[e['id']] = live.dig(outlet(e), 'now') if e['enabled'] && e['applied'] && e['failover']
+      end
+    end
+    {'ok'=>true, 'revision'=>data['revision'], 'entries'=>current, 'groups'=>data.fetch('groups', []),
+     'settings'=>data.fetch('settings', DEFAULTS), 'selected'=>selected}
   end
 
   def probe_context(request)
@@ -422,7 +443,7 @@ module OCMultiport
       return nil if mode == 'rule'
       raise Failure, '无法确定默认入口的当前代理模式' unless %w[global direct].include?(mode)
     end
-    name = mode ? (mode == 'global' ? 'GLOBAL' : 'DIRECT') : entry['node']
+    name = mode ? (mode == 'global' ? 'GLOBAL' : 'DIRECT') : outlet(entry)
     live = api(config, 'GET', '/proxies', nil, 5).fetch('proxies', {})
     raise Failure, '内核节点列表格式错误' unless live.is_a?(Hash)
     chain = []
@@ -472,16 +493,32 @@ module OCMultiport
     original = File.binread(path)
     config = read_yaml(path)
     proxies = api(config, 'GET', '/proxies').fetch('proxies', {})
+    if old['groups'] && !old['groups'].empty? && !request.key?('groups')
+      raise Failure, '请强制刷新页面以保留故障转移配置'
+    end
+    request = request.merge('settings'=>old['settings']) if old['settings'] && !request.key?('settings')
+    groups, settings = validate_failover(request, entries, config, proxies, old)
+    data = {'revision'=>old['revision'] + 1, 'entries'=>entries, 'groups'=>groups, 'settings'=>settings}
     addresses = local_ips
     entries.each do |e|
       raise Failure, "#{e['host']} 不是路由器本机地址" unless addresses.include?(e['host'])
       next unless e['enabled']
-      raise Failure, "找不到节点或策略组：#{e['node']}" unless proxies.key?(e['node'])
+      raise Failure, "找不到节点或策略组：#{e['node']}" unless e['failover'] || proxies.key?(e['node'])
       previous = old['entries'].find { |p| p['enabled'] && p['id'] == e['id'] && p['host'] == e['host'] && p['port'] == e['port'] }
       next if previous
       raise Failure, "端口 #{e['port']} 已被其他服务占用" if endpoints.any? { |p| p['port'] == e['port'] }
     end
-    candidate = merge(config, entries)
+    candidate = merge(config, entries, groups)
+    targets = candidate['listeners'].map { |l| l['name'] }
+    applied = entries.map { |e| e.merge('applied'=>!e['enabled'] || targets.include?(PREFIX + e['id'])) }
+    active = applied.select { |e| e['enabled'] && e['applied'] }
+    if candidate == config && entries == old['entries'] && active.all? { |e| listening?(e) }
+      result = view(data, applied, config)
+      raise Failure, '独立策略组尚未加载，请等待 OpenClash 同步' if result['selected'].value?(nil)
+      raise Conflict, '运行配置已更新' unless runtime_path == path && File.binread(path) == original
+      atomic(STORE, encode(data))
+      return result
+    end
     tmp = ScratchFile.new(['.oc-mp-check-', '.yaml'], ROOT)
     begin
       tmp.chmod(0600); tmp.write(YAML.dump(candidate)); tmp.flush
@@ -500,8 +537,13 @@ module OCMultiport
       changed = true
       atomic(path, YAML.dump(candidate))
       api(config, 'PUT', '/configs?force=true', {'path'=>path})
-      raise Failure, '内核加载后未检测到新增监听端口' unless entries.all? { |e| !e['enabled'] || listening?(e) }
-      atomic(STORE, encode({'revision'=>old['revision'] + 1, 'entries'=>entries}))
+      raise Failure, '内核加载后未检测到新增监听端口' unless active.all? { |e| listening?(e) }
+      result = view(data, applied, candidate)
+      active.each do |e|
+        next unless e['failover']
+        raise Failure, '内核尚未加载故障转移组' unless candidates(e, groups).include?(result['selected'][e['id']])
+      end
+      atomic(STORE, encode(data))
     rescue StandardError => error
       if changed
         begin
@@ -513,15 +555,11 @@ module OCMultiport
       end
       raise Failure, "#{error.is_a?(Failure) ? error.message : '保存配置失败'}，已恢复原配置"
     end
-    {'ok'=>true, 'revision'=>old['revision'] + 1, 'entries'=>entries.map { |e| e.merge('applied'=>true) }}
+    result
   end
 
   def run
-    if ARGV[0] == 'merge'
-      path = ARGV.fetch(1)
-      atomic(path, YAML.dump(merge(read_yaml(path), validate(saved['entries']))))
-      return
-    end
+    return supervise if ARGV[0] == 'watch'
     if %w[delay nodes node_delay node_ip].include?(ARGV[0])
       # Read-only probes run independently; do not hold the apply lock while
       # waiting for the network. Atomic snapshots/revision checks reject races.
@@ -529,9 +567,15 @@ module OCMultiport
       puts encode(result)
       return
     end
-    Dir.mkdir('/var/lock', 0755) unless File.directory?('/var/lock')
-    File.open('/var/lock/oc-multiport.lock', File::RDWR|File::CREAT, 0600) do |lock|
-      raise Failure, '其他操作正在应用，请稍后重试' unless lock.flock(File::LOCK_EX|File::LOCK_NB)
+    with_lock(ARGV[0] == 'merge') do
+      if ARGV[0] == 'merge'
+        path = ARGV.fetch(1)
+        data = saved
+        entries = validate(data['entries'])
+        groups, = validate_failover(data, entries)
+        atomic(path, YAML.dump(merge(read_yaml(path), entries, groups)))
+        return
+      end
       result = case ARGV[0]
                when 'state' then state
                when 'apply' then apply(decode(File.read(ARGV.fetch(1))))
@@ -549,4 +593,5 @@ module OCMultiport
   end
 end
 
+require_relative 'openclash_multiport_failover'
 OCMultiport.run if $PROGRAM_NAME == __FILE__
